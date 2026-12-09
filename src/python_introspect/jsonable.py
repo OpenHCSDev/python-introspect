@@ -246,6 +246,34 @@ class JsonDecodable(ABC):
     def from_jsonable(cls, value: JsonValue):
         """Build this type from its JSON spelling."""
 
+    @classmethod
+    def jsonable_input_schema(cls):
+        """Pydantic core schema of the JSON spelling ``from_jsonable`` reads.
+
+        Any JSON value by default; a type narrows it to publish its shape.
+        """
+
+        from pydantic_core import core_schema
+
+        return core_schema.any_schema()
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source_type, handler):
+        """Let pydantic read and write this type through its own JSON spelling."""
+
+        from pydantic_core import core_schema
+
+        def decode(value: object):
+            if isinstance(value, cls):
+                return value
+            return cls.from_jsonable(value)
+
+        return core_schema.no_info_plain_validator_function(
+            decode,
+            json_schema_input_schema=cls.jsonable_input_schema(),
+            serialization=core_schema.plain_serializer_function_ser_schema(to_jsonable),
+        )
+
 
 class MemberFamily(ABC):
     """The classes a declared field type admits, each named by one tag.
