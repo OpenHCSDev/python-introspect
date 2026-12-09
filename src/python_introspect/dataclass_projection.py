@@ -18,7 +18,7 @@ from typing import (
 from metaclass_registry import AutoRegisterMeta
 
 from .annotation_types import is_union_type, resolved_class_annotations
-from .jsonable import MemberFamily, registered_class_from_key
+from .jsonable import JsonDecodable, MemberFamily, registered_class_from_key
 from .validation import validate_annotated_dataclass, validate_annotation_value
 
 DataclassT = TypeVar("DataclassT")
@@ -153,6 +153,10 @@ def _mapping_value_for_annotation(
         return converted
     if annotation is Any:
         return value
+    if isinstance(annotation, type) and issubclass(annotation, JsonDecodable):
+        if isinstance(value, annotation):
+            return value
+        return annotation.from_jsonable(value)
     if annotation is tuple:
         if not isinstance(value, (list, tuple)):
             raise TypeError(f"{path} must be an array.")

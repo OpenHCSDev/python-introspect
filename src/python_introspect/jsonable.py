@@ -232,6 +232,21 @@ def _registered_class_from_registry(family: AutoRegisterMeta, key: JsonValue) ->
     return matches[0]
 
 
+class JsonDecodable(ABC):
+    """A type that owns its decoding from the JSON value its encoder produces.
+
+    ``dataclass_from_mapping`` hands a field annotated with a subclass its raw
+    boundary value, so the type that writes its JSON spelling also reads it.
+    """
+
+    __slots__ = ()
+
+    @classmethod
+    @abstractmethod
+    def from_jsonable(cls, value: JsonValue):
+        """Build this type from its JSON spelling."""
+
+
 class MemberFamily(ABC):
     """The classes a declared field type admits, each named by one tag.
 

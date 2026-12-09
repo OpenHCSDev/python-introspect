@@ -53,6 +53,7 @@ from .dataclass_projection import (
     project_dataclass,
 )
 from .jsonable import (
+    JsonDecodable,
     JsonObject,
     JsonScalar,
     JsonValue,
@@ -126,6 +127,7 @@ __all__ = [
     "validate_annotation_value",
     "AnnotationChoices",
     "RegisteredClassChoices",
+    "JsonDecodable",
     "declared_annotation_choices",
     "FieldLabel",
     "declared_field_label",
