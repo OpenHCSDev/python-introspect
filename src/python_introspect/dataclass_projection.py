@@ -153,7 +153,7 @@ def _mapping_value_for_annotation(
         return converted
     if annotation is Any:
         return value
-    if isinstance(annotation, type) and issubclass(annotation, JsonDecodable):
+    if origin is None and isinstance(annotation, type) and issubclass(annotation, JsonDecodable):
         if isinstance(value, annotation):
             return value
         return annotation.from_jsonable(value)
