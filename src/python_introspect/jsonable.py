@@ -27,24 +27,31 @@ from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum
 from functools import singledispatch
 from pathlib import Path
+import typing
 from typing import Annotated, ForwardRef, TypeAlias, get_args, get_origin
 
 from metaclass_registry import AutoRegisterMeta
 
-from .annotation_types import is_union_type, resolved_class_annotations
+from .annotation_types import is_union_type, resolved_class_annotations, unwrap_type_alias
 from .choices import AnnotationChoices
 from .signature_analyzer import signature_analysis_target
 
 JsonScalar: TypeAlias = str | int | float | bool | None
 # Recursive aliases retain this declaration's namespace when imported by
 # dataclasses; get_type_hints evaluates the reference in this module.
+# Wrapping in TypeAliasType on Python 3.12+ preserves named recursion for
+# Pydantic/FastMCP schema generation without breaking Python 3.10/3.11 syntax.
 _JSON_VALUE_REFERENCE = ForwardRef("JsonValue", module=__name__)
-JsonValue: TypeAlias = (
+_JSON_VALUE_UNION: TypeAlias = (
     JsonScalar
     | Mapping[str, _JSON_VALUE_REFERENCE]
     | tuple[_JSON_VALUE_REFERENCE, ...]
     | list[_JSON_VALUE_REFERENCE]
 )
+if hasattr(typing, "TypeAliasType"):
+    JsonValue = typing.TypeAliasType("JsonValue", _JSON_VALUE_UNION)
+else:
+    JsonValue: TypeAlias = _JSON_VALUE_UNION
 JsonObject: TypeAlias = Mapping[str, JsonValue]
 
 
@@ -96,6 +103,7 @@ def _jsonable_as_declared(annotation: object, value: object) -> JsonValue:
 
     if value is None:
         return None
+    annotation = unwrap_type_alias(annotation)
     origin = get_origin(annotation)
     if origin is Annotated:
         return _jsonable_as_declared(get_args(annotation)[0], value)
@@ -288,6 +296,7 @@ class MemberFamily(ABC):
     def declared_by(annotation: object) -> MemberFamily | None:
         """The family ``annotation`` declares, or None when it names one class."""
 
+        annotation = unwrap_type_alias(annotation)
         if is_union_type(annotation):
             members = tuple(
                 member

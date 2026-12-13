@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import types
+import typing
 from collections.abc import Mapping
 from enum import Enum
 from types import MappingProxyType
@@ -20,6 +21,17 @@ from typing import (
 
 
 _RESOLVED_BY_CLASS: WeakKeyDictionary[type, Mapping[str, object]] = WeakKeyDictionary()
+_TYPE_ALIAS_TYPES: tuple[type, ...] = (
+    (typing.TypeAliasType,) if hasattr(typing, "TypeAliasType") else ()
+)
+
+
+def unwrap_type_alias(annotation: object) -> object:
+    """Unwrap PEP 695 ``TypeAliasType`` wrappers to their underlying type expression."""
+
+    while isinstance(annotation, _TYPE_ALIAS_TYPES):
+        annotation = annotation.__value__
+    return annotation
 
 
 def resolved_class_annotations(owner: type) -> Mapping[str, object]:
