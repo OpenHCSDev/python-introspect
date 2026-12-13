@@ -18,7 +18,7 @@ from typing import (
 
 from annotated_types import Ge, Gt, Interval, Le, Len, Lt, MaxLen, MinLen, Predicate
 
-from .annotation_types import is_union_type, resolved_class_annotations
+from .annotation_types import is_union_type, resolved_class_annotations, unwrap_type_alias
 from .choices import AnnotationChoices
 
 
@@ -105,6 +105,7 @@ def validate_annotation_value(
 ) -> None:
     """Validate one value against a resolved annotation and its metadata."""
 
+    annotation = unwrap_type_alias(annotation)
     origin = get_origin(annotation)
     if origin is Annotated:
         base_type, *metadata = get_args(annotation)

@@ -17,7 +17,7 @@ from typing import (
 
 from metaclass_registry import AutoRegisterMeta
 
-from .annotation_types import is_union_type, resolved_class_annotations
+from .annotation_types import is_union_type, resolved_class_annotations, unwrap_type_alias
 from .jsonable import JsonDecodable, MemberFamily, registered_class_from_key
 from .validation import validate_annotated_dataclass, validate_annotation_value
 
@@ -145,6 +145,7 @@ def _mapping_value_for_annotation(
     *,
     path: str,
 ) -> object:
+    annotation = unwrap_type_alias(annotation)
     origin = get_origin(annotation)
     if origin is Annotated:
         base_type = get_args(annotation)[0]
