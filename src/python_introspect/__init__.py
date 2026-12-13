@@ -40,7 +40,7 @@ from .enableable import (
     mark_enableable,
 )
 from .choices import AnnotationChoices, declared_annotation_choices
-from .field_label import FieldLabel, declared_field_label
+from python_introspect.field_label import DeclaredDisplayLabel, FieldLabel, declared_field_label
 from .validation import (
     AnnotatedDataclassValidationMixin,
     AnnotationValidationError,
@@ -129,6 +129,7 @@ __all__ = [
     "RegisteredClassChoices",
     "JsonDecodable",
     "declared_annotation_choices",
+    "DeclaredDisplayLabel",
     "FieldLabel",
     "declared_field_label",
     # Dataclass projection
