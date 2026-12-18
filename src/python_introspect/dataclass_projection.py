@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import MISSING, fields, is_dataclass
+from dataclasses import MISSING, dataclass, fields, is_dataclass
 from enum import Enum
+from functools import cache
 from pathlib import Path
 from typing import (
     Annotated,
@@ -17,9 +18,9 @@ from typing import (
 
 from metaclass_registry import AutoRegisterMeta
 
-from .annotation_types import is_union_type, resolved_class_annotations, unwrap_type_alias
-from .jsonable import JsonDecodable, MemberFamily, registered_class_from_key
-from .validation import validate_annotated_dataclass, validate_annotation_value
+from python_introspect.annotation_types import is_union_type, resolved_class_annotations, unwrap_type_alias
+from python_introspect.jsonable import JsonDecodable, MemberFamily, registered_class_from_key
+from python_introspect.validation import validate_annotated_dataclass, validate_annotation_value
 
 DataclassT = TypeVar("DataclassT")
 
@@ -98,12 +99,35 @@ def dataclass_from_mapping(
     return result
 
 
-def project_dataclass(
+@dataclass(frozen=True)
+class _ProjectionFields:
+    shared_names: tuple[str, ...]
+    target_names: frozenset[str]
+
+
+@cache
+def _projection_fields(
+    target_names: tuple[str, ...], source_names: frozenset[str]
+) -> _ProjectionFields:
+    return _ProjectionFields(
+        tuple(name for name in target_names if name in source_names),
+        frozenset(target_names),
+    )
+
+
+def construct_dataclass_projection(
     target_type: type[DataclassT],
     source: object,
     **overrides: object,
 ) -> DataclassT:
-    """Project shared declared fields from one dataclass into another."""
+    """Copy shared init fields, leaving validation to the target constructor.
+
+    Use for already-typed objects when replacing a direct constructor call.
+    Defaults, factories and post-init hooks still belong to that constructor.
+    Only selected, non-overridden source fields are read; field values are never
+    traversed. The cached plan depends only on declared field names, never on
+    class equality, class hashing or field values.
+    """
 
     if not isinstance(target_type, type) or not is_dataclass(target_type):
         raise TypeError(
@@ -113,28 +137,34 @@ def project_dataclass(
     if not is_dataclass(source) or isinstance(source, type):
         raise TypeError("project_dataclass requires a dataclass source instance.")
 
-    target_fields = tuple(
-        declared_field for declared_field in fields(target_type) if declared_field.init
+    projection = _projection_fields(
+        tuple(declared_field.name for declared_field in fields(target_type) if declared_field.init),
+        frozenset(declared_field.name for declared_field in fields(source)),
     )
-    target_names = {declared_field.name for declared_field in target_fields}
-    invalid_overrides = tuple(sorted(set(overrides) - target_names))
+    invalid_overrides = tuple(sorted(set(overrides) - projection.target_names))
     if invalid_overrides:
         raise ValueError(
             f"{target_type.__name__} received undeclared override(s): "
             f"{', '.join(invalid_overrides)}."
         )
 
-    source_values = {
-        declared_field.name: object.__getattribute__(source, declared_field.name)
-        for declared_field in fields(source)
-    }
     constructor_values = {
-        declared_field.name: source_values[declared_field.name]
-        for declared_field in target_fields
-        if declared_field.name in source_values
+        name: object.__getattribute__(source, name)
+        for name in projection.shared_names
+        if name not in overrides
     }
     constructor_values.update(overrides)
-    result = target_type(**constructor_values)
+    return target_type(**constructor_values)
+
+
+def project_dataclass(
+    target_type: type[DataclassT],
+    source: object,
+    **overrides: object,
+) -> DataclassT:
+    """Project shared declared fields and validate every annotated result field."""
+
+    result = construct_dataclass_projection(target_type, source, **overrides)
     validate_annotated_dataclass(result)
     return result
 
