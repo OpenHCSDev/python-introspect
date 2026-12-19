@@ -302,7 +302,8 @@ class MemberFamily(ABC):
             )
             return UnionMembers(members) if len(members) > 1 else None
         if isinstance(annotation, AutoRegisterMeta):
-            return RegisteredMembers(annotation)
+            family = RegisteredMembers(annotation)
+            return family if inspect.isabstract(annotation) or len(family.members()) > 1 else None
         if (
             isinstance(annotation, type)
             and is_dataclass(annotation)

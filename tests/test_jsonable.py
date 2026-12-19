@@ -427,3 +427,25 @@ class Unresolved:
 def test_a_dataclass_whose_field_types_do_not_resolve_is_not_projected():
     with pytest.raises(TypeError, match="Unresolved cannot be projected.*NotImportedAtRunTime"):
         to_jsonable(Unresolved(1))
+
+
+def test_concrete_single_member_registered_class_is_not_a_member_family():
+    from python_introspect.jsonable import MemberFamily
+
+    class Base(metaclass=AutoRegisterMeta):
+        __registry_key__ = "kind"
+        kind = None
+
+    @dataclass(frozen=True)
+    class Alpha(Base):
+        kind = "alpha"
+        x: int = 1
+
+    @dataclass(frozen=True)
+    class Beta(Base):
+        kind = "beta"
+        y: int = 2
+
+    assert MemberFamily.declared_by(Base) is not None
+    assert MemberFamily.declared_by(Alpha) is None
+    assert MemberFamily.declared_by(Beta) is None
