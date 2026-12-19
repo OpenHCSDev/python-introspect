@@ -29,6 +29,7 @@ classifiers = [
 dependencies = [
     "annotated-types>=0.7.0",
     "metaclass-registry>=0.1.0",
+    "typing-extensions>=4.6.0",
 ]
 
 [project.optional-dependencies]
