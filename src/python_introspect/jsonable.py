@@ -27,20 +27,20 @@ from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum
 from functools import singledispatch
 from pathlib import Path
-import typing
 from typing import Annotated, ForwardRef, TypeAlias, get_args, get_origin
+from typing_extensions import TypeAliasType
 
 from metaclass_registry import AutoRegisterMeta
 
-from .annotation_types import is_union_type, resolved_class_annotations, unwrap_type_alias
-from .choices import AnnotationChoices
-from .signature_analyzer import signature_analysis_target
+from python_introspect.annotation_types import is_union_type, resolved_class_annotations, unwrap_type_alias
+from python_introspect.choices import AnnotationChoices
+from python_introspect.signature_analyzer import signature_analysis_target
 
 JsonScalar: TypeAlias = str | int | float | bool | None
 # Recursive aliases retain this declaration's namespace when imported by
 # dataclasses; get_type_hints evaluates the reference in this module.
-# Wrapping in TypeAliasType on Python 3.12+ preserves named recursion for
-# Pydantic/FastMCP schema generation without breaking Python 3.10/3.11 syntax.
+# Named recursion lets schema generators follow this same domain on every
+# supported Python version.
 _JSON_VALUE_REFERENCE = ForwardRef("JsonValue", module=__name__)
 _JSON_VALUE_UNION: TypeAlias = (
     JsonScalar
@@ -48,10 +48,7 @@ _JSON_VALUE_UNION: TypeAlias = (
     | tuple[_JSON_VALUE_REFERENCE, ...]
     | list[_JSON_VALUE_REFERENCE]
 )
-if hasattr(typing, "TypeAliasType"):
-    JsonValue = typing.TypeAliasType("JsonValue", _JSON_VALUE_UNION)
-else:
-    JsonValue: TypeAlias = _JSON_VALUE_UNION
+JsonValue = TypeAliasType("JsonValue", _JSON_VALUE_UNION)
 JsonObject: TypeAlias = Mapping[str, JsonValue]
 
 
