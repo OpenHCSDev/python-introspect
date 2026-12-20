@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import types
+import typing
 from collections.abc import Mapping
 from enum import Enum
 from types import MappingProxyType
@@ -21,12 +22,16 @@ from typing_extensions import TypeAliasType
 
 
 _RESOLVED_BY_CLASS: WeakKeyDictionary[type, Mapping[str, object]] = WeakKeyDictionary()
+if sys.version_info >= (3, 12):
+    _TypeAliasWrapper = TypeAliasType | typing.TypeAliasType
+else:
+    _TypeAliasWrapper = TypeAliasType
 
 
 def unwrap_type_alias(annotation: object) -> object:
-    """Unwrap PEP 695 ``TypeAliasType`` wrappers to their underlying type expression."""
+    """Unwrap native and backported PEP 695 aliases to their underlying expression."""
 
-    while isinstance(annotation, TypeAliasType):
+    while isinstance(annotation, _TypeAliasWrapper):
         annotation = annotation.__value__
     return annotation
 

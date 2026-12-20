@@ -9,7 +9,7 @@ Extensibility:
     type resolution for framework-specific types (lazy configs, proxies, etc.)
 """
 
-__version__ = "0.4.7"
+__version__ = "0.4.8"
 
 from .signature_analyzer import (
     SignatureAnalyzer,
