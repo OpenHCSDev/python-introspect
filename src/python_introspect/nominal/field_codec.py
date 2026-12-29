@@ -17,6 +17,8 @@ from abc import ABC, abstractmethod
 from base64 import b64decode, b64encode
 from collections.abc import (
     Callable,
+    Collection,
+    Hashable,
     Iterable,
     Iterator,
     Mapping,
@@ -79,6 +81,7 @@ from python_introspect.nominal.json_schema import (
     JsonString,
     JsonValue,
 )
+from python_introspect.nominal.registration_inheritance import RegistrationInheritance
 from python_introspect.nominal.sealed import Sealed
 from python_introspect.validation import (
     AnnotationValidationError,
@@ -91,7 +94,14 @@ if TYPE_CHECKING:
     from pydantic_core import CoreSchema
 
 
+class DataclassInstance(Protocol):
+    """Any dataclass instance: the field table ``dataclasses`` stamps on every one."""
+
+    __dataclass_fields__: ClassVar[dict[str, Field[object]]]
+
+
 T = TypeVar("T")
+_DescT = TypeVar("_DescT", bound="ValueDescription")
 V = TypeVar("V")
 _DirT_co = TypeVar("_DirT_co", covariant=True)
 _RepT_co = TypeVar("_RepT_co", covariant=True)
@@ -824,6 +834,65 @@ class EditorFormat(ValueDirective[Callable[[object], JsonValue]]):
         return cls.read(annotation, fallback)
 
 
+class Editor(ValueDirective[type]):
+    pass
+
+
+class Catalog(ValueDirective[type]):
+    pass
+
+
+class Multiline(FlagDirective):
+    pass
+
+
+class TargetBound(FlagDirective):
+    pass
+
+
+RegistrationPolicyValue: TypeAlias = type[RegistrationInheritance[object]]
+
+
+class RegistrationPolicy(ValueDirective[RegistrationPolicyValue]):
+    pass
+
+
+class SlicePolicy(ValueDirective[type]):
+    pass
+
+
+class NativeContext(ValueDirective[object]):
+    pass
+
+
+class NativeScope(FlagDirective):
+    pass
+
+
+class RuntimeScope(FlagDirective):
+    pass
+
+
+class WatchPaths(ValueDirective[Callable[..., tuple[Path, ...]]]):
+    pass
+
+
+class WatchSource(ValueDirective[type]):
+    pass
+
+
+class WatchViews(ValueDirective[tuple[type, ...]]):
+    pass
+
+
+class Differs(ValueDirective[Callable[[object, object], bool]]):
+    pass
+
+
+class ContextSource(ValueDirective[type]):
+    pass
+
+
 class ArgumentDefault(ABC):
     """One declared parser-default policy; constructor defaults stay with the field."""
 
@@ -1162,7 +1231,11 @@ class FieldPlan(ViewColumn):
             schema.update(description=description.value)
         for choices in WireChoices.single(self.annotation):
             schema.update(enum=list(choices.value()))
-        if declared.default is not MISSING and default_holds_value(declared):
+        if (
+            declared.default is not MISSING
+            and default_holds_value(declared)
+            and not OmittedPresence.is_omitted(declared.default)
+        ):
             schema.update(default=FieldCodec.encode(declared.default, annotation))
         return {self.key: schema}
 
@@ -1177,6 +1250,8 @@ class FieldPlan(ViewColumn):
         )
 
     def omitted(self, value: object) -> bool:
+        if OmittedPresence.is_omitted(value):
+            return True
         if not self.omit_default:
             return False
         declared = self.declared
@@ -1512,10 +1587,16 @@ class ExternalNullMember:
         return False
 
 
-class SingleExternalMember(ExternalField, MroDispatch, DeclaredFamily):
+class ExternalNull(ExternalField, MroDispatch):
+    """A family's declared null member owns nullable external ingress."""
+
     @classmethod
     def _is_non_null_external_member(cls) -> bool:
         return True
+
+    @classmethod
+    @abstractmethod
+    def members_with(cls, capability: type) -> tuple[type[Self], ...]: ...
 
     @classmethod
     def decode_external(cls, value: object, record: Mapping[str, object]) -> object:
@@ -1538,6 +1619,8 @@ class SingleExternalMember(ExternalField, MroDispatch, DeclaredFamily):
     def from_wire(cls, value: object) -> Self:
         return FieldCodec.decode_external(cls, value, {})
 
+
+class SingleExternalMember(ExternalNull, DeclaredFamily):
     @classmethod
     def wire_member(cls, value: object) -> type[Self]:
         del value
@@ -1553,10 +1636,19 @@ class DefaultExternalName:
     """The family member selected when an external name is absent or unrecognized."""
 
 
-class ExternalName(ExternalField, DeclaredFamily):
+class DefaultedName(ABC):
+    """Precedes a family's base so an absent or unrecognized name selects DefaultExternalName."""
+
+    @classmethod
+    @abstractmethod
+    def member_or_default(cls, name: object, default_capability: type) -> type[Self]: ...
+
     @classmethod
     def recorded_member(cls, name: object) -> type[Self]:
         return cls.member_or_default(name, DefaultExternalName)
+
+
+class ExternalName(ExternalField, DefaultedName, DeclaredFamily):
 
     @classmethod
     @boundary_decoder
@@ -2374,6 +2466,17 @@ class StrWireStructure(FieldRepresentation[_RepT_co]):
         return compile_decoder(str)
 
 
+class ExternalWireValue(ExternalField, WireValue):
+    """An external field whose decoding delegates directly to ``from_wire``."""
+
+    __slots__ = ()
+
+    @classmethod
+    def decode_external_value(cls, value: object, record: Mapping[str, object]) -> Self:
+        del record
+        return cls.from_wire(FieldCodec.encode(value))
+
+
 class TextWireValue(JsonString, WireValue):
     """A string-backed wire value exposing its ``text`` attribute directly on the wire."""
 
@@ -2528,6 +2631,22 @@ class SingleFieldValue(ExternalJsonShape[object], SingleValueEncoding):
     @classmethod
     def argument_options(cls, argument: Argument) -> dict[str, object]:
         return compile_decoder(cls.wire_field().annotation).argument_options(argument)
+
+
+class DeclaredWireType(ExternalJsonShape[object], WireValue):
+    """A member whose whole wire value is one declared JSON type, converted by its own
+    from_wire and to_wire."""
+
+    wire_type: ClassVar[object]
+
+    @classmethod
+    def wire_structure(cls, structural: ValueDecoder[object]) -> ValueDecoder[object]:
+        del structural
+        return compile_decoder(cls.wire_type)
+
+    @classmethod
+    def schema(cls) -> dict[str, JsonValue]:
+        return FieldCodec.value_schema(cls.wire_type)
 
 
 class MemberUnion(ExternalJsonShape[object], WireValue):
@@ -2725,6 +2844,57 @@ class NullPresence(MroDispatch):
     def ordinary(value: object) -> bool:
         del value
         return True
+
+
+class OmittedWireValue:
+    """An omitted wire-field sentinel, distinct from JSON ``null``, ``false``, and ``0``."""
+
+    __slots__ = ()
+
+    def __copy__(self) -> Self:
+        return self
+
+    def __deepcopy__(self, memo: object) -> Self:
+        del memo
+        return self
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls,
+        source_type: object,
+        handler: GetCoreSchemaHandler,
+    ) -> CoreSchema:
+        del source_type, handler
+        from pydantic_core import core_schema
+
+        return core_schema.is_instance_schema(cls)
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls,
+        schema: CoreSchema,
+        handler: object,
+    ) -> dict[str, JsonValue]:
+        del schema, handler
+        return {"not": {}}
+
+
+class OmittedPresence(MroDispatch):
+    @classmethod
+    def is_omitted(cls, value: object) -> bool:
+        return bool(cls.handler_for(value.__class__)(value))
+
+    @handles(OmittedWireValue)
+    @staticmethod
+    def omitted_wire_value(value: OmittedWireValue) -> bool:
+        del value
+        return True
+
+    @handles(object)
+    @staticmethod
+    def ordinary(value: object) -> bool:
+        del value
+        return False
 
 
 class RecordTag(MroDispatch):
@@ -3273,6 +3443,18 @@ class SequenceNumber(ValidatedScalar):
             raise MalformedRecord(f"{cls.__name__} is at least {cls.minimum}")
         return position
 
+
+class EnvelopeSequence(SequenceNumber):
+    """A positive 1-based envelope sequence position."""
+
+    minimum = 1
+
+
+class ProjectionSequence(SequenceNumber):
+    """A non-negative projection sequence position (0 before the first envelope)."""
+
+    minimum = 0
+
     @classmethod
     def schema(cls) -> dict[str, JsonValue]:
         return {"type": "integer", "minimum": cls.minimum}
@@ -3334,6 +3516,12 @@ class Sha256Text(HexDigits):
     digits = 64
 
 
+class Hex256Text(HexDigits):
+    """256 bits written as 64 lowercase hex digits."""
+
+    digits = 64
+
+
 class GitCommitText(HexDigits):
     """A git commit, abbreviated to no fewer than seven digits."""
 
@@ -3355,6 +3543,56 @@ class DisclosedRecord:
             for plan in FieldCodec.field_plans(cls)
             if DisclosureIdentity.marks(plan.annotation)
         )
+
+    def disclose(self, presentation: type[_DescT]) -> _DescT:
+        identity = type(self).disclosure_identity()
+        return (
+            presentation.identified_record(self, identity)
+            if identity
+            else presentation.record(self)
+        )
+
+
+class ValueDescription(MroDispatch, ABC):
+    """Presentation dispatch independent of FieldCodec's external decoder dispatch."""
+
+    @classmethod
+    def describe(cls, value: object) -> Self:
+        handler: Callable[[object], Self] = cls.handler_for(type(value))
+        return handler(value)
+
+    @handles(DisclosedRecord)
+    @classmethod
+    def disclosed(cls, value: DisclosedRecord) -> Self:
+        return value.disclose(cls)
+
+    @classmethod
+    @abstractmethod
+    def scalar(cls, value: object) -> Self: ...
+
+    @classmethod
+    @abstractmethod
+    def record(cls, value: object) -> Self: ...
+
+    @classmethod
+    @abstractmethod
+    def identified_record(cls, value: object, identity: tuple[FieldPlan, ...]) -> Self: ...
+
+    @classmethod
+    @abstractmethod
+    def class_value(cls, value: type) -> Self: ...
+
+    @classmethod
+    @abstractmethod
+    def family_value(cls, value: type[DeclaredFamily]) -> Self: ...
+
+    @classmethod
+    @abstractmethod
+    def mapping(cls, value: Mapping[Hashable, object]) -> Self: ...
+
+    @classmethod
+    @abstractmethod
+    def sequence(cls, value: Collection[object]) -> Self: ...
 
 
 class Projected(ViewColumn, property):
@@ -4720,7 +4958,11 @@ class UnionDecoder(_SharedValueEncoder[_ValT_co], _ContextDecoder[_ValT_co]):
         return _cached_union_decoder(members)
 
     def value_schema(self) -> dict[str, JsonValue]:
-        args = get_args(self.target)
+        raw_args = get_args(self.target)
+        present_args = tuple(
+            item for item in raw_args if not _is_subclass_candidate(item, OmittedWireValue)
+        )
+        args = present_args or raw_args
         if len(args) == 1:
             return FieldCodec.value_schema(args[0])
         return FieldCodec.alternatives_schema(
@@ -5909,7 +6151,7 @@ class ErrorRecord(TaggedUnion, affix=""):
 
     @classmethod
     def of(cls, value: BaseException) -> ErrorRecord:
-        return _ErrorRecordDispatch.encode(value)
+        return ErrorRecorder.encode(value)
 
     @abstractmethod
     def error(self, target: type[BaseException]) -> BaseException: ...
@@ -5937,7 +6179,7 @@ class ReportedErrorRecord(TaggedRecordMember, ErrorRecord):
         return ReportedError.report(self.error_class, self.message, target)
 
 
-class _ErrorRecordDispatch(MroDispatch):
+class ErrorRecorder(MroDispatch):
     @classmethod
     def encode(cls, value: BaseException) -> ErrorRecord:
         return cls.handler_for(value.__class__)(value)
@@ -5982,10 +6224,43 @@ def _is_pydantic_model_class(target: object) -> TypeIs[type[PydanticWireValue]]:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _OmittedValueDecoder(ValueDecoder[OmittedWireValue]):
+    target: type[OmittedWireValue]
+
+    def value_schema(self) -> dict[str, JsonValue]:
+        return {"not": {}}
+
+    @property
+    def non_null_alternative(self) -> bool:
+        return False
+
+    def fits_wire(self, data: object) -> bool:
+        del data
+        return False
+
+    def accepts_value(self, value: object) -> bool:
+        return isinstance(value, self.target)
+
+    def compared(self, value: object) -> object:
+        del value
+        return self.target
+
+    def decode(self, data: object) -> OmittedWireValue:
+        del data
+        raise MalformedRecord(f"{self.target.__name__} is an omitted field, not a JSON value")
+
+    def encode(self, value: object) -> object:
+        del value
+        raise MalformedRecord(f"{self.target.__name__} is an omitted field, not a JSON value")
+
+
 class _MemberDecoders(dict[object, ValueDecoder[object]]):
     def __missing__(self, target: object) -> ValueDecoder[object]:
         decoder: ValueDecoder[object]
-        if _is_pydantic_model_class(target):
+        if _is_type(target) and issubclass(target, OmittedWireValue):
+            decoder = _OmittedValueDecoder(target)
+        elif _is_pydantic_model_class(target):
             decoder = _PydanticDecoder(target)
         elif _is_type(target) and is_dataclass(target):
             decoder = _RecordDecoder(target)
@@ -5996,3 +6271,132 @@ class _MemberDecoders(dict[object, ValueDecoder[object]]):
 
 
 _member_decoders = _MemberDecoders()
+
+
+_SharedDecodedT = TypeVar("_SharedDecodedT")
+
+
+@dataclass(frozen=True)
+class JsonNode(DeclaredFamily, declared_name=None):
+    family_discriminator = "node"
+
+    @abstractmethod
+    def expand(self, previous: list[JsonValue]) -> JsonValue: ...
+
+    @abstractmethod
+    def content_key(self) -> tuple[object, ...]: ...
+
+    @staticmethod
+    def require(previous: list[JsonValue], index: int) -> JsonValue:
+        if not 0 <= index < len(previous):
+            raise MalformedRecord(f"JSON reference {index} is not an earlier node")
+        return previous[index]
+
+
+@dataclass(frozen=True)
+class JsonLiteral(JsonNode, declared_name="literal"):
+    value: JsonValue
+
+    def content_key(self) -> tuple[object, ...]:
+        return (type(self), FieldCodec.compact(self.value))
+
+    def expand(self, previous: list[JsonValue]) -> JsonValue:
+        del previous
+        return self.value
+
+
+@dataclass(frozen=True)
+class JsonArray(JsonNode, declared_name="array"):
+    items: tuple[int, ...]
+
+    def content_key(self) -> tuple[object, ...]:
+        return (type(self), self.items)
+
+    def expand(self, previous: list[JsonValue]) -> JsonValue:
+        return [self.require(previous, index) for index in self.items]
+
+
+@dataclass(frozen=True)
+class JsonObjectNode(JsonNode, declared_name="object"):
+    entries: dict[str, int]
+
+    def content_key(self) -> tuple[object, ...]:
+        return (type(self), tuple(self.entries.items()))
+
+    def expand(self, previous: list[JsonValue]) -> JsonValue:
+        return {key: self.require(previous, index) for key, index in self.entries.items()}
+
+
+@dataclass
+class JsonCapture(MroDispatch):
+    """Decode the raw JSON boundary once; aliases refer to earlier completed nodes."""
+
+    nodes: list[JsonNode] = field(default_factory=list)
+    sources: dict[int, tuple[object, int]] = field(default_factory=dict)
+    active: set[int] = field(default_factory=set)
+    interned: dict[tuple[object, ...], int] = field(default_factory=dict)
+
+    @handles(CapturedJson)
+    def _captured_node(self, value: JsonValue) -> JsonNode:
+        return JsonLiteral(value)
+
+    @handles(dict)
+    def _object_node(self, value: dict[str, JsonValue]) -> JsonNode:
+        return JsonObjectNode({key: self.capture(item) for key, item in value.items()})
+
+    @handles(list)
+    def _array_node(self, value: list[JsonValue]) -> JsonNode:
+        return JsonArray(tuple(self.capture(item) for item in value))
+
+    @handles(object)
+    def _literal_node(self, value: JsonValue) -> JsonNode:
+        return JsonLiteral(value)
+
+    def capture(self, value: JsonValue) -> int:
+        identity = id(value)
+        if identity in self.sources:
+            return self.sources[identity][1]
+        if identity in self.active:
+            raise MalformedRecord("A JSON document cannot contain a cycle")
+        self.active.add(identity)
+        try:
+            handler = self.handler_for(type(value))
+            node: JsonNode = handler(self, value)
+            key = node.content_key()
+            if key in self.interned:
+                index = self.interned[key]
+            else:
+                index = len(self.nodes)
+                self.nodes.append(node)
+                self.interned[key] = index
+            self.sources[identity] = (value, index)
+            return index
+        finally:
+            self.active.remove(identity)
+
+
+@dataclass(frozen=True)
+class SharedJson:
+    """One captured publication, expanded only through the requested record declaration."""
+
+    nodes: tuple[JsonNode, ...] = ()
+    roots: tuple[int, ...] = ()
+
+    @classmethod
+    def of(cls, values: object, declaration: object) -> SharedJson:
+        encoded = FieldCodec.encode_shared(values, declaration)
+        if not isinstance(encoded, list):
+            raise MalformedRecord("Shared JSON roots must be a declared array")
+        capture = JsonCapture()
+        roots = tuple(capture.capture(value) for value in encoded)
+        return cls(tuple(capture.nodes), roots)
+
+    def expanded(self) -> tuple[JsonValue, ...]:
+        expanded: list[JsonValue] = []
+        for node in self.nodes:
+            expanded.append(node.expand(expanded))
+        return tuple(JsonNode.require(expanded, root) for root in self.roots)
+
+    def decode(self, declaration: TypeForm[_SharedDecodedT]) -> _SharedDecodedT:
+        return FieldCodec.decode_shared(declaration, list(self.expanded()))
+

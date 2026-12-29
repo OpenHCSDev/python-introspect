@@ -847,3 +847,114 @@ def test_native_value_decoder_constraints_and_constructor_admission() -> None:
     assert FieldCodec.decode(SignedSplit, 15) == 15
     with pytest.raises(MalformedRecord):
         FieldCodec.decode(SignedSplit, -1)
+
+
+
+from python_introspect.nominal import OmittedWireValue
+
+
+class _SampleAbsent(OmittedWireValue):
+    __slots__ = ()
+
+
+_SAMPLE_ABSENT = _SampleAbsent()
+
+
+def test_omitted_wire_value_tristate_and_unified_json_value() -> None:
+    import python_introspect as pi
+    from python_introspect.nominal import (
+        ConfigurationRecord,
+        DeclaredChoice,
+        DeclaredRecord,
+        FieldCodec,
+        InheritEmpty,
+        JsonObject as NominalJsonObject,
+        JsonValue as NominalJsonValue,
+        LifecycleState,
+        MalformedRecord,
+        OmittedWireValue,
+        Pending,
+        SharedJson,
+        Successful,
+        TitledChoice,
+    )
+
+    assert pi.JsonValue is NominalJsonValue
+    assert pi.JsonObject is NominalJsonObject
+
+    @dataclass(frozen=True, kw_only=True)
+    class SparseSummary(DeclaredRecord):
+        shape: tuple[int, ...] | _SampleAbsent = _SAMPLE_ABSENT
+        spacing: float | None | _SampleAbsent = _SAMPLE_ABSENT
+        components: pi.JsonObject | _SampleAbsent = _SAMPLE_ABSENT
+        values: tuple[pi.JsonValue, ...] = ()
+
+    empty = SparseSummary()
+    assert FieldCodec.encode_record(empty) == {"values": []}
+
+    explicit_null = SparseSummary(shape=[2, 4, 4], spacing=None, components={"well": "A01"})  # type: ignore[arg-type]
+    assert explicit_null.shape == (2, 4, 4)
+    encoded_null = FieldCodec.encode_record(explicit_null)
+    assert encoded_null == {
+        "shape": [2, 4, 4],
+        "spacing": None,
+        "components": {"well": "A01"},
+        "values": [],
+    }
+    decoded_null = SparseSummary.decode_wire(encoded_null)
+    assert decoded_null.shape == (2, 4, 4)
+    assert decoded_null.spacing is None
+    assert decoded_null.components == {"well": "A01"}
+
+    decoded_omitted = SparseSummary.decode_wire({"values": [1, "x", {"nested": True}]})
+    assert decoded_omitted.shape is _SAMPLE_ABSENT
+    assert decoded_omitted.spacing is _SAMPLE_ABSENT
+    assert decoded_omitted.components is _SAMPLE_ABSENT
+    assert decoded_omitted.values == (1, "x", {"nested": True})
+
+    with pytest.raises(MalformedRecord):
+        SparseSummary.decode_wire({"shape": None, "values": []})
+
+    schema = FieldCodec.record_schema(SparseSummary)
+    props = schema["properties"]
+    assert isinstance(props, dict)
+    assert props["shape"] == {"type": "array", "items": {"type": "integer"}}
+
+    @dataclass(frozen=True, kw_only=True)
+    class SampleCfg(ConfigurationRecord):
+        retries: int = 3
+
+    @dataclass(frozen=True, kw_only=True)
+    class FullCfg(SampleCfg):
+        host: str = "localhost"
+
+    updated = SampleCfg(retries=7).applied_to(FullCfg(retries=1, host="remote"))
+    assert updated == FullCfg(retries=7, host="remote")
+    assert InheritEmpty.apply("", "kept") == "kept"
+    assert InheritEmpty.apply("override", "kept") == "override"
+
+    class ModeChoice(DeclaredChoice):
+        pass
+
+    class FastChoice(TitledChoice, ModeChoice, declared_name="fast"):
+        title = "Fast Mode"
+
+    assert FastChoice.choice_label() == "Fast Mode"
+
+    class JobLifecycle(DeclaredFamily, LifecycleState):
+        pass
+
+    class QueuedJob(Pending, JobLifecycle, declared_name="queued"):
+        @classmethod
+        def successors(cls) -> tuple[type[LifecycleState], ...]:
+            return (DoneJob,)
+
+    class DoneJob(Successful, JobLifecycle, declared_name="done"):
+        pass
+
+    assert JobLifecycle.transition_table() == {"queued": frozenset({"done"}), "done": frozenset()}
+
+    shared_leaf: dict[str, NominalJsonValue] = {"k": [1, 2]}
+    captured = SharedJson.of([shared_leaf, shared_leaf], list[dict[str, NominalJsonValue]])
+    assert captured.roots[0] == captured.roots[1]
+    assert captured.decode(list[dict[str, NominalJsonValue]]) == [{"k": [1, 2]}, {"k": [1, 2]}]

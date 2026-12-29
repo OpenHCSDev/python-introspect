@@ -27,8 +27,7 @@ from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum
 from functools import singledispatch
 from pathlib import Path
-from typing import Annotated, ForwardRef, TypeAlias, get_args, get_origin
-from typing_extensions import TypeAliasType
+from typing import Annotated, get_args, get_origin
 
 from metaclass_registry import AutoRegisterMeta
 
@@ -36,20 +35,11 @@ from python_introspect.annotation_types import is_union_type, resolved_class_ann
 from python_introspect.choices import AnnotationChoices
 from python_introspect.signature_analyzer import signature_analysis_target
 
-JsonScalar: TypeAlias = str | int | float | bool | None
-# Recursive aliases retain this declaration's namespace when imported by
-# dataclasses; get_type_hints evaluates the reference in this module.
-# Named recursion lets schema generators follow this same domain on every
-# supported Python version.
-_JSON_VALUE_REFERENCE = ForwardRef("JsonValue", module=__name__)
-_JSON_VALUE_UNION: TypeAlias = (
-    JsonScalar
-    | Mapping[str, _JSON_VALUE_REFERENCE]
-    | tuple[_JSON_VALUE_REFERENCE, ...]
-    | list[_JSON_VALUE_REFERENCE]
+from python_introspect._json_types import (
+    JsonObject as JsonObject,
+    JsonScalarValue as JsonScalar,
+    JsonValue as JsonValue,
 )
-JsonValue = TypeAliasType("JsonValue", _JSON_VALUE_UNION)
-JsonObject: TypeAlias = Mapping[str, JsonValue]
 
 
 def _declared_field_types(owner: type) -> Mapping[str, object]:
