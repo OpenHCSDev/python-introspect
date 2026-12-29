@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, ClassVar, ForwardRef, TypeAlias
+from typing import (
+    TYPE_CHECKING,
+    ClassVar,
+    ForwardRef,
+    Mapping as _TypingMapping,
+    Sequence as _TypingSequence,
+    TypeAlias,
+)
 from typing_extensions import TypeAliasType
 
 JsonScalarValue: TypeAlias = str | int | float | bool | None
 if TYPE_CHECKING:
     JsonValue: TypeAlias = (
         JsonScalarValue
-        | Sequence["JsonValue"]
-        | Mapping[str, "JsonValue"]
+        | _TypingSequence["JsonValue"]
+        | _TypingMapping[str, "JsonValue"]
     )
 else:
     _JSON_VALUE_REFERENCE = ForwardRef("JsonValue", module=__name__)
@@ -45,6 +52,14 @@ class JsonScalar(JsonSchemaOwner):
     @classmethod
     def schema(cls) -> dict[str, JsonValue]:
         return {"type": cls.json_type}
+
+
+class JsonNumber(JsonScalar):
+    """A wire value serialized as a JSON number."""
+
+    __slots__ = ()
+
+    json_type = "number"
 
 
 class JsonString(JsonScalar):

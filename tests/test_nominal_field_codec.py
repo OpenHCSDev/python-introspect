@@ -5,7 +5,7 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
-from typing import Annotated, Any, ClassVar, Generic, TypeVar
+from typing import Annotated, ClassVar, Generic, TypeVar
 
 import pytest
 from metaclass_registry.declared_family import DeclaredFamily
@@ -158,9 +158,9 @@ def test_generic_dataclass_substitution() -> None:
     assert FieldCodec.decode(IntListEnvelope, wire) == item
 
 
-class CustomAttachmentScope(AcceptsNull[Any], ExternalJsonShape[Any], NullWireValue):
+class CustomAttachmentScope(AcceptsNull[object], ExternalJsonShape[object], NullWireValue):
     @classmethod
-    def wire_structure(cls, structural: Any) -> Any:
+    def wire_structure(cls, structural: object) -> object:
         del structural
         return FieldCodec.value_decoder(type(None)) if hasattr(FieldCodec, "value_decoder") else None
 
@@ -177,7 +177,7 @@ class CustomAttachmentScope(AcceptsNull[Any], ExternalJsonShape[Any], NullWireVa
 @dataclass(frozen=True)
 class NoAttachment(CustomAttachmentScope):
     @classmethod
-    def wire_structure(cls, structural: Any) -> Any:
+    def wire_structure(cls, structural: object) -> object:
         from python_introspect.nominal.field_codec import compile_decoder
 
         del structural
@@ -442,13 +442,14 @@ def test_nominal_text_paths_and_digests() -> None:
         ident="node-01",
         rel_path="models/ckpt.safetensors",
         fs_path=Path("runs/exp1"),
-        abs_path=Path("/var/lib/openhcs"),
+        abs_path=Path.cwd().resolve(),
         summary="single line summary",
         recorded_at=RecordedTimestamp("2026-12-28T21:00:00Z"),
     )
     wire = FieldCodec.encode_record(rec)
     assert FieldCodec.decode(ResourceRecord, wire) == rec
-    assert PathText.encode(CustomPathLike(str(PurePosixPath("a/b")))) == "a/b"
+    sample_rel = str(Path("a", "b"))
+    assert PathText.encode(CustomPathLike(sample_rel)) == sample_rel
 
     with pytest.raises(MalformedRecord):
         FieldCodec.decode(Annotated[str, ResourcePathText], "/etc/passwd")

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import fields, is_dataclass
-from typing import TypedDict, cast
+from typing import TypedDict
 from typing_extensions import Unpack
 
 from metaclass_registry.core import REPLACES_REGISTERED_ATTRIBUTE
@@ -31,7 +31,7 @@ class ServesDeclaration(FamilyMeta):
         bases: tuple[type, ...],
         namespace: dict[str, object],
         **options: Unpack[FamilyOptions],
-    ) -> ServesDeclaration:
+    ) -> FamilyMeta:
         declarations = DeclarationBases.of(bases)
         if len(declarations) > 1:
             raise TypeError(f"{name} serves two declarations: {declarations!r}")
@@ -41,10 +41,10 @@ class ServesDeclaration(FamilyMeta):
             if is_dataclass(declaration):
                 namespace.setdefault("__eq__", declared_value_equal(declaration))
                 namespace.setdefault("__hash__", declaration.__hash__)
-        cls = cast(ServesDeclaration, super().__new__(mcs, name, bases, namespace, **options))
+        created = super().__new__(mcs, name, bases, namespace, **options)
         for declaration in declarations:
-            cast(type[DeclaredFamily], cls)._served_declaration(declaration)
-        return cls
+            _DECLARATION_BASES.notify_served(created, declaration)
+        return created
 
 
 def declared_value_equal(_wrapper_declaration: type) -> Callable[[object, object], bool]:
@@ -64,30 +64,47 @@ class DeclarationBases(MroDispatch):
 
     @handles(ServesDeclaration)
     @staticmethod
-    def served(base: type[DeclaredFamily]) -> tuple[type[DeclaredFamily], ...]:
-        del base
-        return ()
+    def served(base: type[DeclaredFamily], found: list[type[DeclaredFamily]]) -> object:
+        del base, found
+        return MroDispatch.DISCARD
 
     @handles(FamilyMeta)
     @staticmethod
-    def declared(base: type[DeclaredFamily]) -> tuple[type[DeclaredFamily], ...]:
+    def declared(base: type[DeclaredFamily], found: list[type[DeclaredFamily]]) -> object:
         """A family member registered under its own name; an intermediate has no name."""
-        return (base,) if base in dict.values(base.__registry_config__.registry_dict) else ()
+        if base in dict.values(base.__registry_config__.registry_dict):
+            found.append(base)
+        return MroDispatch.DISCARD
 
     @handles(type)
     @staticmethod
-    def plain(base: type) -> tuple[type[DeclaredFamily], ...]:
-        del base
-        return ()
+    def plain(base: type, found: list[type[DeclaredFamily]]) -> object:
+        del base, found
+        return MroDispatch.DISCARD
+
+    def collect(self, bases: tuple[type, ...]) -> tuple[type[DeclaredFamily], ...]:
+        found: list[type[DeclaredFamily]] = []
+        for base in bases:
+            self.dispatch_sync(base, found)
+        return tuple(found)
+
+    def notify_served(self, created: FamilyMeta, declaration: type[DeclaredFamily]) -> None:
+        _SERVED_HOOK.dispatch_sync(created, declaration)
 
     @classmethod
     def of(cls, bases: tuple[type, ...]) -> tuple[type[DeclaredFamily], ...]:
-        handler_lookup = cls.handler_for
-        return tuple(
-            found
-            for base in bases
-            for found in cast(
-                Callable[[type], tuple[type[DeclaredFamily], ...]],
-                handler_lookup(type(base)),
-            )(base)
-        )
+        return _DECLARATION_BASES.collect(bases)
+
+
+class _ServedHook(MroDispatch):
+    """Invoke _served_declaration on a newly constructed ServesDeclaration class."""
+
+    @handles(ServesDeclaration)
+    @staticmethod
+    def notify(served: type[DeclaredFamily], declaration: type[DeclaredFamily]) -> object:
+        served._served_declaration(declaration)
+        return MroDispatch.DISCARD
+
+
+_DECLARATION_BASES = DeclarationBases()
+_SERVED_HOOK = _ServedHook()

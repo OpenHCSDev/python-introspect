@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from typing import Callable, cast
 
 from metaclass_registry import MroDispatch, handles
 from typing_extensions import Self
@@ -15,20 +14,25 @@ from python_introspect.nominal.field_codec import Sha256Text
 class _Utf8Content(MroDispatch):
     """UTF-8 byte extraction without foreign isinstance checks."""
 
-    @classmethod
-    def to_bytes(cls, content: str | bytes) -> bytes:
-        handler = cast(Callable[[object], bytes], cls.handler_for(content.__class__))
-        return handler(content)
+    def extract(self, content: str | bytes) -> bytes:
+        out: list[bytes] = []
+        self.dispatch_sync(content, out)
+        return out[0]
 
     @handles(str)
     @staticmethod
-    def from_text(content: str) -> bytes:
-        return content.encode("utf-8")
+    def from_text(content: str, out: list[bytes]) -> object:
+        out.append(content.encode("utf-8"))
+        return MroDispatch.DISCARD
 
     @handles(bytes)
     @staticmethod
-    def from_bytes(content: bytes) -> bytes:
-        return content
+    def from_bytes(content: bytes, out: list[bytes]) -> object:
+        out.append(content)
+        return MroDispatch.DISCARD
+
+
+_UTF8_CONTENT = _Utf8Content()
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,7 +46,7 @@ class TextDigest:
 
     @classmethod
     def hex_of(cls, content: str | bytes) -> str:
-        return hashlib.sha256(_Utf8Content.to_bytes(content)).hexdigest()
+        return hashlib.sha256(_UTF8_CONTENT.extract(content)).hexdigest()
 
     @classmethod
     def of(cls, text: str) -> Self:
