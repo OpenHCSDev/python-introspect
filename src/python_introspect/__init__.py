@@ -9,7 +9,7 @@ Extensibility:
     type resolution for framework-specific types (lazy configs, proxies, etc.)
 """
 
-__version__ = "0.4.8"
+__version__ = "0.5.0"
 
 from .signature_analyzer import (
     SignatureAnalyzer,
@@ -91,6 +91,7 @@ from .annotation_types import (
 )
 from .callable_declaration import callable_declaration_kwargs
 from .runtime_parameter import RuntimeParameterDeclarationABC
+from . import nominal
 
 __all__ = [
     # Version
@@ -170,4 +171,6 @@ __all__ = [
     "callable_declaration_kwargs",
     # Runtime-supplied callable parameters
     "RuntimeParameterDeclarationABC",
+    # Nominal wire codec
+    "nominal",
 ]
