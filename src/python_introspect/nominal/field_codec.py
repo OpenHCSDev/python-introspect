@@ -4393,7 +4393,7 @@ def _declared_member(
 @dataclass(frozen=True, slots=True)
 class _FamilyNameDecoder(
     _ChoiceDecoder[type[DeclaredFamily]],
-    _ScalarDecoder[type[DeclaredFamily], type],
+    _ScalarDecoder[type[DeclaredFamily], object],
 ):
     origins = (type,)
     bound: type[DeclaredFamily] = DeclaredFamily
@@ -4424,9 +4424,8 @@ class _FamilyNameDecoder(
     def from_annotation(
         cls, target: object, args: tuple[object, ...]
     ) -> ValueDecoder[type[DeclaredFamily]]:
-        if _TypeCandidate.matches(target):
-            for bound in _declared_family_class_args(args):
-                return _FamilyNameDecoder(target, bound)
+        for bound in _declared_family_class_args(args):
+            return _FamilyNameDecoder(target, bound)
         raise UnsupportedFieldType(f"Unsupported JSON type: {target}")
 
     @classmethod
@@ -4437,9 +4436,8 @@ class _FamilyNameDecoder(
         representation: type[FieldRepresentation[object]],
     ) -> ValueDecoder[type[DeclaredFamily]]:
         del representation
-        if _TypeCandidate.matches(target):
-            for bound in _declared_family_class_args(args):
-                return cls(target, bound)
+        for bound in _declared_family_class_args(args):
+            return cls(target, bound)
         raise UnsupportedFieldType(f"Unsupported JSON type: {target}")
 
     def external_decoders(self, data: object) -> Iterable[ExternalDecoder]:

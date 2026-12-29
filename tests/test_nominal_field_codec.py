@@ -591,3 +591,29 @@ def test_optional_pydantic_integration() -> None:
     wire = FieldCodec.encode_record(holder)
     assert wire == {"model": {"name": "alpha", "score": 9}}
     assert FieldCodec.decode(ModelHolder, wire) == holder
+
+
+class SampleMode(DeclaredFamily, affix="Mode"):
+    pass
+
+
+class FastMode(SampleMode):
+    pass
+
+
+class SafeMode(SampleMode):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _ModeSelectionRecord:
+    mode: type[SampleMode] = FastMode
+
+
+def test_declared_family_class_field_roundtrip_and_schema() -> None:
+    record = _ModeSelectionRecord(mode=SafeMode)
+    encoded = FieldCodec.encode(record, _ModeSelectionRecord)
+    assert encoded == {"mode": "safe"}
+    assert FieldCodec.decode(_ModeSelectionRecord, encoded) == record
+    schema = FieldCodec.value_schema(_ModeSelectionRecord)
+    assert "properties" in schema
