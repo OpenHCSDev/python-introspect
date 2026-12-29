@@ -2,34 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import (
-    TYPE_CHECKING,
-    ClassVar,
-    ForwardRef,
-    Mapping as _TypingMapping,
-    Sequence as _TypingSequence,
-    TypeAlias,
-)
-from typing_extensions import TypeAliasType
+from typing import ClassVar
 
-JsonScalarValue: TypeAlias = str | int | float | bool | None
-if TYPE_CHECKING:
-    JsonValue: TypeAlias = (
-        JsonScalarValue
-        | _TypingSequence["JsonValue"]
-        | _TypingMapping[str, "JsonValue"]
-    )
-else:
-    _JSON_VALUE_REFERENCE = ForwardRef("JsonValue", module=__name__)
-    _JSON_VALUE_UNION: TypeAlias = (
-        JsonScalarValue
-        | Mapping[str, _JSON_VALUE_REFERENCE]
-        | tuple[_JSON_VALUE_REFERENCE, ...]
-        | list[_JSON_VALUE_REFERENCE]
-    )
-    JsonValue = TypeAliasType("JsonValue", _JSON_VALUE_UNION)
-JsonObject: TypeAlias = Mapping[str, JsonValue]
+from python_introspect._json_types import (
+    JsonObject as JsonObject,
+    JsonScalarValue as JsonScalarValue,
+    JsonValue as JsonValue,
+)
 
 
 class JsonSchemaOwner:
