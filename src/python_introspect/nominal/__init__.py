@@ -76,6 +76,11 @@ from .field_codec import (
     InlineFamilyPlan,
     InlineFieldPlan,
     InlineRecordPlan,
+    JsonArray,
+    JsonCapture,
+    JsonLiteral,
+    JsonNode,
+    JsonObjectNode,
     JsonShapeFamily,
     JsonShapeMember,
     K,
@@ -135,6 +140,7 @@ from .field_codec import (
     SchemaDefinition,
     SchemaDefinitions,
     SequenceNumber,
+    SharedJson,
     Sha256Text,
     SharedValueDecoding,
     SharedValueEncoding,
@@ -239,13 +245,6 @@ from .served_declaration import (
     ServesDeclaration,
     declared_value_equal,
 )
-from .shared_json import (
-    JsonArray,
-    JsonCapture,
-    JsonLiteral,
-    JsonNode,
-    SharedJson,
-)
 from .text_digest import (
     TextDigest,
 )
@@ -333,6 +332,7 @@ __all__ = [
     "JsonCapture",
     "JsonLiteral",
     "JsonNode",
+    "JsonObjectNode",
     "JsonNumber",
     "JsonObject",
     "JsonScalar",
