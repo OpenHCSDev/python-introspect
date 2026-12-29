@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import fields, is_dataclass, replace
@@ -172,6 +173,8 @@ def validate_annotation_value(
     if annotation is float:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise TypeError(f"{path} must be float; got {type(value).__name__}.")
+        if not math.isfinite(value):
+            raise AnnotationValidationError(f"{path} must be finite; got {value!r}.")
         return
     if isinstance(annotation, type) and not isinstance(value, annotation):
         raise TypeError(

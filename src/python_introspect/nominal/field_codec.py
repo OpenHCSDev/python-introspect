@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from typing_extensions import Format as _AnnotationFormat, get_annotations as _get_annotations, get_type_hints
 import argparse
-from base64 import b64decode, b64encode
 import hashlib
+import importlib
 import inspect
 import json
 import math
@@ -15,10 +14,9 @@ import re
 import sys
 import types
 from abc import ABC, abstractmethod
+from base64 import b64decode, b64encode
 from collections.abc import (
     Callable,
-    Collection,
-    Hashable,
     Iterable,
     Iterator,
     Mapping,
@@ -26,10 +24,10 @@ from collections.abc import (
 )
 from contextvars import ContextVar
 from copy import copy, deepcopy
-from dataclasses import MISSING, Field, dataclass, field, fields, is_dataclass
+from dataclasses import MISSING, Field, dataclass, field, fields, is_dataclass, replace
 from datetime import datetime
 from enum import Enum, EnumMeta, IntFlag
-from functools import cache, cached_property, lru_cache, partial, reduce
+from functools import cache, cached_property, partial, reduce
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -50,25 +48,46 @@ from typing import (
 )
 from urllib.parse import quote
 from uuid import uuid4
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 
+from annotated_types import BaseMetadata, Ge, Gt, Interval, Le, Len, Lt, MaxLen, MinLen
 from metaclass_registry.declared_family import DeclaredFamily, FamilyMeta, UntaggedRecords
 from metaclass_registry.mro_dispatch import MroDispatch, handles
+from typing_extensions import Format as _AnnotationFormat
 from typing_extensions import (
-    TypeIs,
     Never,
     Self,
     TypeAliasType,
     TypeForm,
+    TypeIs,
     get_original_bases,
+    get_type_hints,
+)
+from typing_extensions import get_annotations as _get_annotations
+
+from python_introspect.annotation_types import (
+    is_union_type,
+    resolved_class_annotations,
+    unwrap_type_alias,
+)
+from python_introspect.choices import AnnotationChoices
+from python_introspect.field_label import declared_field_label
+from python_introspect.nominal.json_schema import (
+    JsonScalar,
+    JsonScalarValue,
+    JsonSchemaOwner,
+    JsonString,
+    JsonValue,
+)
+from python_introspect.nominal.sealed import Sealed
+from python_introspect.validation import (
+    AnnotationValidationError,
+    _validate_constraint,
+    validate_annotated_dataclass,
 )
 
-from python_introspect.field_label import declared_field_label
-from python_introspect.nominal.json_schema import JsonScalar, JsonScalarValue, JsonSchemaOwner, JsonString, JsonValue
-from python_introspect.nominal.sealed import Sealed
-
 if TYPE_CHECKING:
-    from pydantic import BaseModel, GetCoreSchemaHandler
+    from pydantic import GetCoreSchemaHandler
     from pydantic_core import CoreSchema
 
 
@@ -122,50 +141,82 @@ class _ClassForwardRef(MroDispatch):
         return value
 
 
-class _TypeCandidate(MroDispatch):
-    @classmethod
-    def classes(cls, candidate: object) -> tuple[type, ...]:
-        return cls.handler_for(type(candidate))(candidate)
+def _build_nominal_lookup(
+    target: TypeForm[T],
+    *accepted: type,
+) -> Callable[[object], TypeIs[T]]:
+    del target
 
-    @classmethod
-    def subclass_of(cls, candidate: object, parent: type | tuple[type, ...]) -> bool:
-        return any(issubclass(found, parent) for found in cls.classes(candidate))
+    class _Lookup(MroDispatch):
+        @handles(*accepted)
+        @staticmethod
+        def matches() -> bool:
+            return True
 
-    @classmethod
-    def matches(cls, candidate: object) -> TypeIs[type]:
-        return bool(cls.classes(candidate))
+        @handles(object)
+        @staticmethod
+        def mismatch() -> bool:
+            return False
 
-    @handles(type)
-    @staticmethod
-    def class_value(candidate: type) -> tuple[type, ...]:
-        return (candidate,)
+    def _matches(value: object) -> TypeIs[T]:
+        return bool(_Lookup.handler_for(type(value))())
 
-    @handles(object)
-    @staticmethod
-    def non_class(candidate: object) -> tuple[type, ...]:
-        del candidate
-        return ()
+    return _matches
 
 
-class _DeclaredFamilyClass(MroDispatch):
-    @classmethod
-    def classes(cls, candidate: object) -> tuple[type[DeclaredFamily], ...]:
-        return cls.handler_for(type(candidate))(candidate)
+def _nominal_candidates(
+    predicate: Callable[[object], TypeIs[T]],
+    value: object,
+) -> tuple[T, ...]:
+    return (value,) if predicate(value) else ()
 
-    @classmethod
-    def matches(cls, candidate: object) -> TypeIs[type[DeclaredFamily]]:
-        return bool(cls.classes(candidate))
 
-    @handles(FamilyMeta)
-    @staticmethod
-    def family_class(candidate: type[DeclaredFamily]) -> tuple[type[DeclaredFamily], ...]:
-        return (candidate,)
+def _nominal_require(
+    predicate: Callable[[object], TypeIs[T]],
+    value: object,
+    error: Callable[[object], Exception],
+) -> T:
+    if predicate(value):
+        return value
+    raise error(value)
 
-    @handles(object)
-    @staticmethod
-    def other(candidate: object) -> tuple[type[DeclaredFamily], ...]:
-        del candidate
-        return ()
+
+_is_type = _build_nominal_lookup(type, type)
+_is_family_class = _build_nominal_lookup(type[DeclaredFamily], FamilyMeta)
+_is_dict = _build_nominal_lookup(dict[str, object], dict)
+_is_list = _build_nominal_lookup(list[object], list)
+_is_str = _build_nominal_lookup(str, str)
+_is_bytes = _build_nominal_lookup(bytes, bytes)
+_is_tuple = _build_nominal_lookup(tuple[object, ...], tuple)
+_is_mapping = _build_nominal_lookup(Mapping[object, object], dict, types.MappingProxyType, Mapping)
+_is_iterable = _build_nominal_lookup(
+    Iterable[object],
+    list,
+    tuple,
+    set,
+    frozenset,
+    dict,
+    types.MappingProxyType,
+    types.GeneratorType,
+    range,
+    Iterable,
+)
+_is_enum_class = _build_nominal_lookup(type[Enum], EnumMeta)
+
+
+def _is_subclass_candidate(candidate: object, parent: type | tuple[type, ...]) -> bool:
+    return any(issubclass(found, parent) for found in _nominal_candidates(_is_type, candidate))
+
+
+def _require_record_object(
+    data: object,
+    message: str = "Expected a record object.",
+) -> dict[str, object]:
+    return _nominal_require(_is_dict, data, lambda _raw: MalformedRecord(message))
+
+
+def _require_wire_text(value: object, message: str) -> str:
+    return _nominal_require(_is_str, value, lambda _raw: MalformedRecord(message))
 
 
 class _RealWireShape(MroDispatch):
@@ -188,76 +239,6 @@ class _RealWireShape(MroDispatch):
     @handles(float)
     @staticmethod
     def from_float(value: float) -> bool:
-        del value
-        return True
-
-    @handles(object)
-    @staticmethod
-    def other(value: object) -> bool:
-        del value
-        return False
-
-
-class _ObjectWireIngress(MroDispatch):
-    @classmethod
-    def matches(cls, data: object) -> TypeIs[dict[str, object]]:
-        return bool(cls.handler_for(data.__class__)(data))
-
-    @classmethod
-    def require_object(
-        cls,
-        data: object,
-        message: str = "Expected a record object.",
-    ) -> dict[str, object]:
-        if not cls.matches(data):
-            raise MalformedRecord(message)
-        return data
-
-    @handles(dict)
-    @staticmethod
-    def from_dict(data: dict[object, object]) -> bool:
-        del data
-        return True
-
-    @handles(object)
-    @staticmethod
-    def other(data: object) -> bool:
-        del data
-        return False
-
-
-class _ArrayWireIngress(MroDispatch):
-    @classmethod
-    def matches(cls, data: object) -> TypeIs[list[object]]:
-        return bool(cls.handler_for(data.__class__)(data))
-
-    @handles(list)
-    @staticmethod
-    def from_list(data: list[object]) -> bool:
-        del data
-        return True
-
-    @handles(object)
-    @staticmethod
-    def other(data: object) -> bool:
-        del data
-        return False
-
-
-class _StringWireIngress(MroDispatch):
-    @classmethod
-    def matches(cls, value: object) -> TypeIs[str]:
-        return bool(cls.handler_for(value.__class__)(value))
-
-    @classmethod
-    def require_text(cls, value: object, message: str) -> str:
-        if not cls.matches(value):
-            raise MalformedRecord(message)
-        return value
-
-    @handles(str)
-    @staticmethod
-    def from_str(value: str) -> bool:
         del value
         return True
 
@@ -294,92 +275,12 @@ class _Utf8Ingress(MroDispatch):
         raise MalformedRecord(f"Expected JSON text, received {value.__class__.__name__}")
 
 
-class _BytesIngress(MroDispatch):
-    @classmethod
-    def require_bytes(cls, value: object) -> bytes:
-        return cls.handler_for(value.__class__)(value)
-
-    @handles(bytes)
-    @staticmethod
-    def from_bytes(value: bytes) -> bytes:
-        return value
-
-    @handles(object)
-    @staticmethod
-    def other(value: object) -> bytes:
-        raise TypeError(f"Expected bytes, received {value.__class__.__name__}")
-
-
-class _TupleIngress(MroDispatch):
-    @classmethod
-    def require_tuple(cls, value: object) -> tuple[object, ...]:
-        return cls.handler_for(value.__class__)(value)
-
-    @handles(tuple)
-    @staticmethod
-    def from_tuple(value: tuple[object, ...]) -> tuple[object, ...]:
-        return value
-
-    @handles(object)
-    @staticmethod
-    def other(value: object) -> tuple[object, ...]:
-        raise MalformedRecord(f"Expected error args tuple, received {value.__class__.__name__}")
-
-
-class _MappingIngress(MroDispatch):
-    @classmethod
-    def require_mapping(cls, value: object) -> Mapping[object, object]:
-        return cls.handler_for(value.__class__)(value)
-
-    @handles(dict, types.MappingProxyType, Mapping)
-    @staticmethod
-    def from_mapping(value: Mapping[object, object]) -> Mapping[object, object]:
-        return value
-
-    @handles(object)
-    @staticmethod
-    def other(value: object) -> Mapping[object, object]:
-        raise TypeError(f"Expected mapping, received {value.__class__.__name__}")
-
-
-class _IterableIngress(MroDispatch):
-    @classmethod
-    def require_iterable(cls, value: object) -> Iterable[object]:
-        return cls.handler_for(value.__class__)(value)
-
-    @handles(list, tuple, set, frozenset, dict, types.MappingProxyType, Iterable)
-    @staticmethod
-    def from_iterable(value: Iterable[object]) -> Iterable[object]:
-        return value
-
-    @handles(object)
-    @staticmethod
-    def other(value: object) -> Iterable[object]:
-        raise TypeError(f"Expected iterable, received {value.__class__.__name__}")
-
-
-class _EnumClass(MroDispatch):
-    @classmethod
-    def require_enum(cls, candidate: object) -> type[Enum]:
-        return cls.handler_for(type(candidate))(candidate)
-
-    @handles(EnumMeta)
-    @staticmethod
-    def enum_class(candidate: type[Enum]) -> type[Enum]:
-        return candidate
-
-    @handles(object)
-    @staticmethod
-    def other(candidate: object) -> type[Enum]:
-        raise UnsupportedFieldType(f"Unsupported Enum type: {candidate}")
-
-
 def _is_unboxed_json_scalar(value: object) -> TypeIs[JsonScalarValue]:
     return value.__class__ in _UNBOXED_SCALAR_CLASSES
 
 
 def _declared_family_class_args(args: tuple[object, ...]) -> tuple[type[DeclaredFamily], ...]:
-    return _DeclaredFamilyClass.classes(args[0]) if args else ()
+    return _nominal_candidates(_is_family_class, args[0]) if args else ()
 
 
 def _pydantic_base_models() -> tuple[type, ...]:
@@ -387,7 +288,7 @@ def _pydantic_base_models() -> tuple[type, ...]:
         return ()
     from pydantic import BaseModel
 
-    return _TypeCandidate.classes(BaseModel)
+    return _nominal_candidates(_is_type, BaseModel)
 
 
 @dataclass
@@ -405,12 +306,12 @@ class SchemaDefinition:
 
     def worth_sharing(self) -> bool:
         body = len(FieldCodec.compact(self.schema))
-        reference = len(FieldCodec.compact({'$ref': self.reference}))
+        reference = len(FieldCodec.compact({"$ref": self.reference}))
         definition = len(FieldCodec.compact(self.encoded())) + len(self.name) + 3
         return body * self.uses > definition + reference * self.uses
 
     def encoded(self) -> dict[str, JsonValue]:
-        return {'$comment': str(self.declaration), **self.schema}
+        return {"$comment": str(self.declaration), **self.schema}
 
 
 @dataclass
@@ -431,9 +332,12 @@ class SchemaDefinitions(Sealed):
             cls.current.reset(token)
 
     @classmethod
-    def value(cls, declaration: object, render: Callable[[], dict[str, JsonValue]]) -> dict[str, JsonValue]:
+    def value(
+        cls, declaration: object, render: Callable[[], dict[str, JsonValue]]
+    ) -> dict[str, JsonValue]:
         def reference() -> dict[str, JsonValue]:
             return cls.current.get().reference(declaration, render)
+
         return cls.build(reference)
 
     def reference(
@@ -452,9 +356,7 @@ class SchemaDefinitions(Sealed):
     def finish(self, schema: dict[str, JsonValue]) -> dict[str, JsonValue]:
         references = {definition.reference: definition for definition in self.definitions.values()}
         shared = {
-            reference
-            for reference, definition in references.items()
-            if definition.worth_sharing()
+            reference for reference, definition in references.items() if definition.worth_sharing()
         }
         unshared = {
             reference: definition
@@ -488,11 +390,13 @@ class _SchemaNodeResolver(MroDispatch):
         if "$id" in value:
             return value
         reference = value.get("$ref")
-        if _StringWireIngress.matches(reference) and reference in unshared:
+        if _is_str(reference) and reference in unshared:
             definition = unshared[reference]
             return {
                 **cls.resolve_record(definition.schema, unshared),
-                **{key: cls.resolve(item, unshared) for key, item in value.items() if key != "$ref"},
+                **{
+                    key: cls.resolve(item, unshared) for key, item in value.items() if key != "$ref"
+                },
             }
         return {key: cls.resolve(item, unshared) for key, item in value.items()}
 
@@ -529,7 +433,7 @@ class UnsupportedFieldType(TypeError):
     """A declaration has no codec, distinct from a malformed supported declaration."""
 
 
-class MalformedRecord(ValueError):  # noqa: N818 - names the refused data
+class MalformedRecord(ValueError):
     """Data that does not satisfy its declaration.
 
     Every data refusal at the JSON and record boundary raises this. A broken
@@ -554,7 +458,9 @@ class MalformedRecord(ValueError):  # noqa: N818 - names the refused data
     def known_located(self, name: str, fix: str) -> dict[str, str]:
         return self.located(name, fix)
 
-    def nested_unknown(self, owner: ValueDecoder[object], prefix: tuple[str, ...]) -> tuple[UnknownField, ...]:
+    def nested_unknown(
+        self, owner: ValueDecoder[object], prefix: tuple[str, ...]
+    ) -> tuple[UnknownField, ...]:
         return ()
 
     def innermost_refusal(self) -> MalformedRecord:
@@ -672,10 +578,10 @@ class UnknownField:
         # one decode failure held the UI thread until it was killed.
         destinations = sorted(set(self.owner.field_paths(name, set())) - {self.path})
         if not destinations:
-            return 'Unknown fields; fix: remove this field'
-        parents = ' or '.join('.'.join(path[:-1]) or 'the top level' for path in destinations)
-        paths = ' or '.join('.'.join(path) for path in destinations)
-        return f'{name} belongs under {parents}; fix: move {name} to {paths}'
+            return "Unknown fields; fix: remove this field"
+        parents = " or ".join(".".join(path[:-1]) or "the top level" for path in destinations)
+        paths = " or ".join(".".join(path) for path in destinations)
+        return f"{name} belongs under {parents}; fix: move {name} to {paths}"
 
 
 class RecordProblems(MalformedRecord, Sealed):
@@ -691,7 +597,7 @@ class RecordProblems(MalformedRecord, Sealed):
 
     @property
     def problems(self) -> dict[str, str]:
-        return {**self.known, **{'.'.join(item.path): item.describe() for item in self.unknown}}
+        return {**self.known, **{".".join(item.path): item.describe() for item in self.unknown}}
 
     def located(self, name: str, fix: str) -> dict[str, str]:
         return {f"{name}.{path}": problem for path, problem in self.problems.items()}
@@ -699,7 +605,9 @@ class RecordProblems(MalformedRecord, Sealed):
     def known_located(self, name: str, fix: str) -> dict[str, str]:
         return {f"{name}.{path}": problem for path, problem in self.known.items()}
 
-    def nested_unknown(self, owner: ValueDecoder[object], prefix: tuple[str, ...]) -> tuple[UnknownField, ...]:
+    def nested_unknown(
+        self, owner: ValueDecoder[object], prefix: tuple[str, ...]
+    ) -> tuple[UnknownField, ...]:
         return tuple(item.enclosed(owner, prefix) for item in self.unknown)
 
     @staticmethod
@@ -991,9 +899,9 @@ class Argument(FieldDirective):
         return self.flags or ("--" + name.replace("_", "-"),)
 
     def text(self, plan: FieldPlan, encoded: object) -> object:
-        for converter_cls in _TypeCandidate.classes(self.options.get("type")):
+        for converter_cls in _nominal_candidates(_is_type, self.options.get("type")):
             if is_dataclass(converter_cls):
-                entry, = FieldCodec.argument_fields(converter_cls)
+                (entry,) = FieldCodec.argument_fields(converter_cls)
                 return entry.value.argument_text(entry.raw(encoded))
         return plan.value.argument_text(encoded)
 
@@ -1048,11 +956,15 @@ class ViewColumn(ABC):
 
     def minimum_width(self, values: Iterable[str]) -> int:
         """Keep headers and individual words intact while the viewport can afford them."""
-        return max(len(self.label), max((len(word) for value in values for word in value.split()), default=0))
+        return max(
+            len(self.label),
+            max((len(word) for value in values for word in value.split()), default=0),
+        )
 
     @staticmethod
-    def fit_widths(weights: Iterable[int], available: int,
-                   minimums: Iterable[int]) -> tuple[int, ...]:
+    def fit_widths(
+        weights: Iterable[int], available: int, minimums: Iterable[int]
+    ) -> tuple[int, ...]:
         """Allocate measured content proportionally after retaining readable words."""
         weights = tuple(max(1, weight) for weight in weights)
         available = min(available, sum(weights))
@@ -1084,7 +996,7 @@ class FieldPlan(ViewColumn):
 
     def require_wire_key(self) -> None:
         key = self.key
-        if not _StringWireIngress.matches(key) or not key:
+        if not _is_str(key) or not key:
             raise TypeError("Wire field names must be nonempty strings.")
 
     @classmethod
@@ -1132,7 +1044,9 @@ class FieldPlan(ViewColumn):
         direct = ((self.key,),) if self.key == key else ()
         return direct + tuple((self.key, *path) for path in self.value.field_paths(key, seen))
 
-    def unknown_under(self, refused: MalformedRecord, owner: ValueDecoder[object]) -> tuple[UnknownField, ...]:
+    def unknown_under(
+        self, refused: MalformedRecord, owner: ValueDecoder[object]
+    ) -> tuple[UnknownField, ...]:
         return refused.nested_unknown(owner, (self.key,))
 
     @cached_property
@@ -1164,6 +1078,11 @@ class FieldPlan(ViewColumn):
     def constructor_required(self) -> bool:
         return self.declared.default is MISSING and self.declared.default_factory is MISSING
 
+    @property
+    def positional_init(self) -> bool:
+        declared = self.declared
+        return bool(declared.init) and declared.kw_only is False
+
     def setting(self, directive: type[ValueDirective[V]], default: D) -> V | D:
         return directive.read(self.annotation, default)
 
@@ -1173,6 +1092,10 @@ class FieldPlan(ViewColumn):
     def assign(self, record: object, value: object) -> None:
         """Assign this declared field on an editable record."""
         setattr(record, self.name, value)
+
+    def accept_python_argument(self, value: object) -> object:
+        """Normalize one constructor argument through this field's compiled ValueDecoder."""
+        return self.value.accept_python(value)
 
     @cached_property
     def argument_normalizer(self) -> Callable[[object], object]:
@@ -1221,7 +1144,9 @@ class FieldPlan(ViewColumn):
         target[key] = value
 
     def project_encoded(
-        self, value: V, record: Callable[[Mapping[str, V]], V],
+        self,
+        value: V,
+        record: Callable[[Mapping[str, V]], V],
     ) -> V:
         """Project an already encoded field through its declared record shape."""
         return record({self.key: value})
@@ -1243,8 +1168,12 @@ class FieldPlan(ViewColumn):
 
     def default(self) -> object:
         declared = self.declared
-        return declared.default if declared.default is not MISSING else (
-            declared.default_factory() if declared.default_factory is not MISSING else MISSING
+        return (
+            declared.default
+            if declared.default is not MISSING
+            else (
+                declared.default_factory() if declared.default_factory is not MISSING else MISSING
+            )
         )
 
     def omitted(self, value: object) -> bool:
@@ -1258,7 +1187,7 @@ class FieldPlan(ViewColumn):
         return False
 
     def captured(self, data: object) -> dict[str, object]:
-        record = _ObjectWireIngress.require_object(data)
+        record = _require_record_object(data)
         return {self.name: record[self.key]} if self.key in record else {}
 
     def raw(self, data: object) -> object:
@@ -1303,7 +1232,9 @@ class FieldPlan(ViewColumn):
         keys: object,
         selections: Mapping[tuple[type, str], object],
     ) -> dict[str, object]:
-        return self.decoded_using(data, lambda value: self.value.decode_keys(value, keys, selections))
+        return self.decoded_using(
+            data, lambda value: self.value.decode_keys(value, keys, selections)
+        )
 
     def decoded_using(self, data: object, decode: Callable[[object], object]) -> dict[str, object]:
         captured = self.captured(data)
@@ -1339,6 +1270,9 @@ class TransientFieldPlan(DeclaredFieldPlan):
 
     def recorded(self) -> tuple[FieldPlan, ...]:
         return ()
+
+    def accept_python_argument(self, value: object) -> object:
+        return value
 
 
 class NullDefaultFieldPlan(DeclaredFieldPlan):
@@ -1398,7 +1332,9 @@ class ContextFieldPlan(DeclaredFieldPlan):
         return None
 
     def project_encoded(
-        self, value: V, record: Callable[[Mapping[str, V]], V],
+        self,
+        value: V,
+        record: Callable[[Mapping[str, V]], V],
     ) -> V:
         return record({})
 
@@ -1452,7 +1388,9 @@ class InlineFieldPlan(DeclaredFieldPlan):
     def field_paths(self, key: str, seen: set[type]) -> tuple[tuple[str, ...], ...]:
         return _RecordDecoder(self.inlined).field_paths(key, seen)
 
-    def unknown_under(self, refused: MalformedRecord, owner: ValueDecoder[object]) -> tuple[UnknownField, ...]:
+    def unknown_under(
+        self, refused: MalformedRecord, owner: ValueDecoder[object]
+    ) -> tuple[UnknownField, ...]:
         return refused.nested_unknown(owner, ())
 
     @cached_property
@@ -1460,7 +1398,7 @@ class InlineFieldPlan(DeclaredFieldPlan):
         declared, representation = FieldCodec.representation(self.annotation)
         if representation.inlined_wire_type():
             return representation.wire_record()
-        if not _TypeCandidate.matches(declared):
+        if not _is_type(declared):
             raise TypeError(f"Expected an inlined record class, got {declared!r}")
         return declared
 
@@ -1481,16 +1419,18 @@ class InlineFieldPlan(DeclaredFieldPlan):
 
     def write_encoded(self, target: dict[str, object], value: object, key: str) -> None:
         del key
-        target.update(_ObjectWireIngress.require_object(value, "Expected an inlined record object."))
+        target.update(_require_record_object(value, "Expected an inlined record object."))
 
     def project_encoded(
-        self, value: V, record: Callable[[Mapping[str, V]], V],
+        self,
+        value: V,
+        record: Callable[[Mapping[str, V]], V],
     ) -> V:
         del record
         return value
 
     def captured(self, data: object) -> dict[str, object]:
-        record = _ObjectWireIngress.require_object(data)
+        record = _require_record_object(data)
         return {self.name: {key: record[key] for key in self.wire_keys if key in record}}
 
     def decode_into(
@@ -1505,7 +1445,7 @@ class InlineRecordPlan(InlineFieldPlan):
         if not super().claims(declared, annotation):
             return False
         value_type = FieldCodec.representation(annotation)[0]
-        return not _DeclaredFamilyClass.matches(value_type)
+        return not _is_family_class(value_type)
 
     def contribute(self, fields: list[FieldPlan]) -> tuple[str, ...]:
         fields.extend(self.record.fields)
@@ -1523,7 +1463,7 @@ class InlineFamilyPlan(InlineFieldPlan):
         if not super().claims(declared, annotation):
             return False
         value_type = FieldCodec.representation(annotation)[0]
-        return _DeclaredFamilyClass.matches(value_type)
+        return _is_family_class(value_type)
 
     @cached_property
     def family(self) -> type[DeclaredFamily]:
@@ -1586,7 +1526,7 @@ class SingleExternalMember(ExternalField, MroDispatch, DeclaredFamily):
     @classmethod
     def decode_null(cls, value: object, record: Mapping[str, object]) -> object:
         del value, record
-        member, = cls.members_with(ExternalNullMember)
+        (member,) = cls.members_with(ExternalNullMember)
         return member()
 
     @handles(object)
@@ -1601,7 +1541,7 @@ class SingleExternalMember(ExternalField, MroDispatch, DeclaredFamily):
     @classmethod
     def wire_member(cls, value: object) -> type[Self]:
         del value
-        member, = (
+        (member,) = (
             candidate
             for candidate in cls.members_with(cls)
             if candidate._is_non_null_external_member()
@@ -1715,7 +1655,9 @@ class SharedValueEncoding(ValueEncoding):
 
 @dataclass
 class SharedValueDecoding:
-    captured: dict[tuple[type, int], tuple[object, FrozenRecordMember]] = field(default_factory=dict)
+    captured: dict[tuple[type, int], tuple[object, FrozenRecordMember]] = field(
+        default_factory=dict
+    )
     closed: bool = False
     current: ClassVar[ContextVar[SharedValueDecoding]]
 
@@ -1732,7 +1674,9 @@ class SharedValueDecoding:
         self.captured.clear()
 
 
-SharedValueDecoding.current = ContextVar("shared_record_read", default=SharedValueDecoding(closed=True))
+SharedValueDecoding.current = ContextVar(
+    "shared_record_read", default=SharedValueDecoding(closed=True)
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1742,6 +1686,37 @@ class ValueDecoder(JsonSchemaOwner, Generic[_ValT_co]):
     origins: ClassVar[tuple[object, ...]] = ()
     annotations: ClassVar[tuple[object, ...]] = ()
     target: object
+    constraints: tuple[object, ...] = field(default=(), kw_only=True)
+    constrained_annotation: object = field(default=_UNDECLARED, kw_only=True)
+
+    @property
+    def schema_target(self) -> object:
+        return self.constrained_annotation if self.constraints else self.target
+
+    def _enforce_constraints(self, value: object) -> None:
+        if not self.constraints:
+            return
+        label = str(self.schema_target)
+        try:
+            for item in self.constraints:
+                _validate_constraint(item, value, label)
+        except AnnotationValidationError as error:
+            raise MalformedRecord(str(error)) from error
+
+    def satisfies_constraints(self, value: object) -> bool:
+        if not self.constraints:
+            return True
+        label = str(self.schema_target)
+        try:
+            for item in self.constraints:
+                _validate_constraint(item, value, label)
+        except AnnotationValidationError:
+            return False
+        return True
+
+    def accept_python(self, value: object) -> object:
+        """Normalize Python constructor input before runtime annotation validation."""
+        return value
 
     def sql_checks(self, column: str, quote: Callable[[object], str]) -> tuple[str, ...]:
         """Stored-value predicates; the SQL owner quotes its column and constants."""
@@ -1754,6 +1729,10 @@ class ValueDecoder(JsonSchemaOwner, Generic[_ValT_co]):
     @property
     def accepts_null(self) -> bool:
         return False
+
+    @property
+    def non_null_alternative(self) -> bool:
+        return not self.accepts_null
 
     def fits_wire(self, data: object) -> bool:
         """Check outer wire shape without decoding nested values.
@@ -1784,7 +1763,8 @@ class ValueDecoder(JsonSchemaOwner, Generic[_ValT_co]):
     @classmethod
     @cache
     def _decoder_tables(
-        cls, pydantic_count: int,
+        cls,
+        pydantic_count: int,
     ) -> tuple[dict[object, type[ValueDecoder[object]]], dict[object, type[ValueDecoder[object]]]]:
         del pydantic_count
         by_origin: dict[object, type[ValueDecoder[object]]] = {}
@@ -1826,8 +1806,10 @@ class ValueDecoder(JsonSchemaOwner, Generic[_ValT_co]):
         matches: list[type[ValueDecoder[object]]] = []
         if annotation in by_annotation:
             matches.append(by_annotation[annotation])
-        type_classes = _TypeCandidate.classes(annotation)
-        declarations: tuple[object, ...] = type_classes[0].__mro__ if type_classes else (annotation,)
+        type_classes = _nominal_candidates(_is_type, annotation)
+        declarations: tuple[object, ...] = (
+            type_classes[0].__mro__ if type_classes else (annotation,)
+        )
         for declaration in declarations:
             origin = get_origin(declaration) or declaration
             if origin in by_origin:
@@ -1856,20 +1838,26 @@ class ValueDecoder(JsonSchemaOwner, Generic[_ValT_co]):
 
     @classmethod
     def with_representation(
-        cls, annotation: object, target: object, args: tuple[object, ...],
+        cls,
+        annotation: object,
+        target: object,
+        args: tuple[object, ...],
         representation: type[FieldRepresentation[object]],
     ) -> ValueDecoder[object]:
         return representation.decoder(
-            annotation, representation,
+            annotation,
+            representation,
             cls.representation_plan(target, args, representation),
         )
 
     @classmethod
     def representation_plan(
-        cls, target: object, args: tuple[object, ...], representation: type[FieldRepresentation[object]],
+        cls,
+        target: object,
+        args: tuple[object, ...],
+        representation: type[FieldRepresentation[object]],
     ) -> ValueDecoder[object]:
         return cls.from_annotation(target, args)
-
 
     @abstractmethod
     def decode(self, data: object) -> _ValT_co:
@@ -1912,7 +1900,7 @@ class ValueDecoder(JsonSchemaOwner, Generic[_ValT_co]):
         return self.decode_bound(data, record)
 
     def _is_accepted(self, value: object) -> TypeIs[_ValT_co]:
-        return self.accepts_value(value)
+        return self.accepts_value(value) and self.satisfies_constraints(value)
 
     def decode_resolved(self, value: object) -> _ValT_co:
         if not self._is_accepted(value):
@@ -1921,7 +1909,7 @@ class ValueDecoder(JsonSchemaOwner, Generic[_ValT_co]):
 
     def accepts_value(self, value: object) -> bool:
         target_cls = self.target
-        return _TypeCandidate.matches(target_cls) and isinstance(value, target_cls)
+        return _is_type(target_cls) and isinstance(value, target_cls)
 
     def accepts_external_value(self, value: object) -> bool:
         """A structural container match does not validate its contents."""
@@ -1930,14 +1918,24 @@ class ValueDecoder(JsonSchemaOwner, Generic[_ValT_co]):
     def encode_document(self, value: object) -> object:
         return self.encode(value)
 
-    def decode_document(self, data: object) -> _ValT_co:
-        return self.decode_bound(data, {})
-
-    def decode_bound(self, data: object, context: Mapping[str, object]) -> _ValT_co:
+    def _decode_document_body(self, data: object) -> _ValT_co:
         return self.decode(data)
 
+    def decode_document(self, data: object) -> _ValT_co:
+        decoded = self._decode_document_body(data)
+        self._enforce_constraints(decoded)
+        return decoded
+
+    def decode_bound(self, data: object, context: Mapping[str, object]) -> _ValT_co:
+        del context
+        decoded = self.decode(data)
+        self._enforce_constraints(decoded)
+        return decoded
+
     def decode_array(
-        self, data: list[object], container: Callable[[Iterable[_ValT_co]], C],
+        self,
+        data: list[object],
+        container: Callable[[Iterable[_ValT_co]], C],
     ) -> C:
         return container(self.decode_bound(value, {}) for value in data)
 
@@ -1961,7 +1959,9 @@ class ValueDecoder(JsonSchemaOwner, Generic[_ValT_co]):
         del data, keys, selections
         raise TypeError("Selected keys require a mapping field")
 
-    editor_annotation: ClassVar[object] = str
+    @property
+    def editor_annotation(self) -> object:
+        return str
 
     def encode_editor(self, value: object) -> JsonValue:
         encoded = FieldCodec.encode(value, self.target)
@@ -1989,6 +1989,17 @@ class ValueDecoder(JsonSchemaOwner, Generic[_ValT_co]):
     def argument_payload(self, text: object) -> object:
         """The payload value that command-line text spells."""
         return text
+
+
+class _StringConstructorDecoder(ValueDecoder[_ValT_co]):
+    """A value whose wire text spelling is also accepted at the Python constructor boundary."""
+
+    __slots__ = ()
+
+    def accept_python(self, value: object) -> object:
+        if value.__class__ is str:
+            return self.decode(value)
+        return value
 
 
 class _TextEditorDecoder(ValueDecoder[_ValT_co]):
@@ -2057,6 +2068,11 @@ class _BaseRepresentedDecoder(ValueDecoder[_ValT_co]):
     def accepts_value(self, value: object) -> bool:
         return self.structural.accepts_value(value)
 
+    def accept_python(self, value: object) -> object:
+        if not NullPresence.holds_value(value):
+            return value
+        return self.structural.accept_python(value)
+
     @boundary_decoder
     def decode(self, data: object) -> _ValT_co:
         return self.representation.decode_field(data, self.structural)
@@ -2092,7 +2108,7 @@ class _SingleFieldDecoder(_RepresentedDecoder[_ValT_co]):
         return rep.wire_field()
 
     @property
-    def editor_annotation(self) -> object:  # type: ignore[override]
+    def editor_annotation(self) -> object:
         return self._single_wire_field().value.editor_annotation
 
     def encode_editor(self, value: object) -> JsonValue:
@@ -2104,7 +2120,9 @@ class _SingleFieldDecoder(_RepresentedDecoder[_ValT_co]):
 
 
 @dataclass(frozen=True, slots=True)
-class _NominalTextDecoder(_BaseRepresentedDecoder[_StrT], _TextEditorDecoder[_StrT]):
+class _NominalTextDecoder(
+    _StringConstructorDecoder[_StrT], _BaseRepresentedDecoder[_StrT], _TextEditorDecoder[_StrT]
+):
     """The field owns the decoded kind; its inherited spelling owns wire text and comparison."""
 
     structural: _ScalarDecoder[_StrT, type[_StrT]]
@@ -2140,16 +2158,14 @@ class FieldRepresentation(MroDispatch, ABC, JsonSchemaOwner, Generic[_RepT_co]):
         return cls
 
     @classmethod
-    def project_view(cls, value: object, view: type[ViewExclusion], annotation: object) -> JsonValue:
+    def project_view(
+        cls, value: object, view: type[ViewExclusion], annotation: object
+    ) -> JsonValue:
         return FieldCodec.encode(value, annotation)
 
     @classmethod
     def producer_owners(cls) -> tuple[type[FieldRepresentation[object]], ...]:
-        return tuple(
-            parent
-            for parent in cls.__mro__
-            if issubclass(parent, FieldRepresentation)
-        )
+        return tuple(parent for parent in cls.__mro__ if issubclass(parent, FieldRepresentation))
 
     @classmethod
     def decoder_for(cls, annotation: object, target: object) -> ValueDecoder[object]:
@@ -2175,7 +2191,11 @@ class FieldRepresentation(MroDispatch, ABC, JsonSchemaOwner, Generic[_RepT_co]):
         structural: ValueDecoder[object],
         wire_structure: ValueDecoder[object],
     ) -> bool:
-        return wire_structure.fits_wire(data) if NullPresence.holds_value(data) else structural.fits_wire(data)
+        return (
+            wire_structure.fits_wire(data)
+            if NullPresence.holds_value(data)
+            else structural.fits_wire(data)
+        )
 
     @classmethod
     def decode_field(cls, data: object, structural: ValueDecoder[_RepT_co]) -> _RepT_co:
@@ -2202,9 +2222,7 @@ class FieldRepresentation(MroDispatch, ABC, JsonSchemaOwner, Generic[_RepT_co]):
     def encode(cls, value: object) -> object: ...
 
     @classmethod
-    def encode_shared(
-        cls,
-        value: object, encoding: ValueEncoding) -> object:
+    def encode_shared(cls, value: object, encoding: ValueEncoding) -> object:
         return encoding.literal(cls.encode(value))
 
     @classmethod
@@ -2251,7 +2269,9 @@ class StructuralRepresentation(FieldRepresentation[object]):
         return FieldCodec.representation(declared)[1]
 
     @classmethod
-    def project_view(cls, value: object, view: type[ViewExclusion], annotation: object) -> JsonValue:
+    def project_view(
+        cls, value: object, view: type[ViewExclusion], annotation: object
+    ) -> JsonValue:
         return FieldCodec._project_structure(value, view, annotation)
 
     @classmethod
@@ -2366,6 +2386,7 @@ class TextWireValue(JsonString, WireValue):
 
 class PydanticWireValue(WireValue):
     if TYPE_CHECKING:
+
         def model_dump(
             self,
             *,
@@ -2378,7 +2399,10 @@ class PydanticWireValue(WireValue):
         def model_validate(cls, obj: object) -> Self: ...
 
         @classmethod
-        def model_json_schema(cls, *, by_alias: bool = True, mode: str = "validation") -> dict[str, JsonValue]: ...
+        def model_json_schema(
+            cls, *, by_alias: bool = True, mode: str = "validation"
+        ) -> dict[str, JsonValue]: ...
+
     """A Pydantic model that serializes to JSON-compatible wire data via ``model_dump``."""
 
     __slots__ = ()
@@ -2407,6 +2431,14 @@ class RecordWireValue(WireValue):
         return FieldCodec.encode_record(self)
 
 
+def _to_wire_ingress(value: object) -> object:
+    """Convert in-memory Python containers and declared values to canonical wire input."""
+    try:
+        return _UndeclaredWireEncoder.encode_value(value)
+    except (TypeError, ValueError) as error:
+        raise MalformedRecord(str(error)) from error
+
+
 class ExternalJsonShape(FieldRepresentation[_RepT_co]):
     """Decode the external shape directly, without revalidating each subtree."""
 
@@ -2418,6 +2450,35 @@ class ExternalJsonShape(FieldRepresentation[_RepT_co]):
     @classmethod
     @abstractmethod
     def from_wire(cls, data: object) -> _RepT_co: ...
+
+    @classmethod
+    def _pydantic_validate(cls, value: object) -> object:
+        if cls in type(value).__mro__:
+            return value
+        try:
+            return FieldCodec.decode(cls, _to_wire_ingress(value))
+        except TypeError as error:
+            raise MalformedRecord(str(error)) from error
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls, _source: object, _handler: GetCoreSchemaHandler
+    ) -> CoreSchema:
+        core_schema = importlib.import_module("pydantic_core").core_schema
+        return core_schema.no_info_plain_validator_function(
+            cls._pydantic_validate,
+            serialization=core_schema.plain_serializer_function_ser_schema(
+                cls.encode,
+                when_used="json",
+            ),
+        )
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, _core_schema: CoreSchema, _handler: object
+    ) -> dict[str, JsonValue]:
+        del _core_schema, _handler
+        return FieldCodec.value_schema(cls)
 
 
 class SingleValueEncoding(WireValue):
@@ -2431,12 +2492,18 @@ class SingleValueEncoding(WireValue):
 
     @classmethod
     def wire_field(cls) -> DeclaredFieldPlan:
-        entry, = (item for item in FieldCodec._record_plan(cls).fields if isinstance(item, DeclaredFieldPlan))
+        (entry,) = (
+            item
+            for item in FieldCodec._record_plan(cls).fields
+            if isinstance(item, DeclaredFieldPlan)
+        )
         return entry
 
     def to_wire(self) -> JsonValue:
         entry = self.wire_field()
-        return _validate_json_value(FieldCodec.encode_document(getattr(self, entry.name), entry.annotation))
+        return _validate_json_value(
+            FieldCodec.encode_document(entry.current(self), entry.annotation)
+        )
 
 
 class SingleFieldValue(ExternalJsonShape[object], SingleValueEncoding):
@@ -2470,7 +2537,9 @@ class MemberUnion(ExternalJsonShape[object], WireValue):
     __slots__ = ()
 
     @classmethod
-    def project_view(cls, value: object, view: type[ViewExclusion], annotation: object) -> JsonValue:
+    def project_view(
+        cls, value: object, view: type[ViewExclusion], annotation: object
+    ) -> JsonValue:
         return RepresentedProjection.of(value, view, annotation)
 
     @classmethod
@@ -2530,7 +2599,13 @@ class DeclaredError(ExternalJsonShape[object], WireValue, Exception):
         error = cls.__new__(cls)
         BaseException.__init__(
             error,
-            *_TupleIngress.require_tuple(FieldCodec.decode(cls.wire_type, data)),
+            *_nominal_require(
+                _is_tuple,
+                FieldCodec.decode(cls.wire_type, data),
+                lambda raw: MalformedRecord(
+                    f"Expected error args tuple, received {raw.__class__.__name__}"
+                ),
+            ),
         )
         return error
 
@@ -2540,7 +2615,10 @@ class SubclassUnion(UntaggedRecords, DeclaredFamily, AcceptsNull[object], Member
 
     @classmethod
     def fits_wire_value(
-        cls, data: object, structural: ValueDecoder[object], wire_structure: ValueDecoder[object],
+        cls,
+        data: object,
+        structural: ValueDecoder[object],
+        wire_structure: ValueDecoder[object],
     ) -> bool:
         return wire_structure.fits_wire(data)
 
@@ -2555,6 +2633,7 @@ class SubclassUnion(UntaggedRecords, DeclaredFamily, AcceptsNull[object], Member
             return super().argument_options(argument)
         return cls.union_decoder().argument_options(argument)
 
+
 class TaggedUnion(SubclassUnion):
     """A family whose members cross the wire as tagged records, each carrying its kind."""
 
@@ -2568,7 +2647,7 @@ class TaggedUnion(SubclassUnion):
 
     @classmethod
     def from_wire(cls, data: object) -> Self:
-        if _ObjectWireIngress.matches(data) and cls.family_discriminator in data:
+        if _is_dict(data) and cls.family_discriminator in data:
             family = cls
             member = _declared_member(family, data[cls.family_discriminator])
             return member._from_tagged_wire(data)
@@ -2584,7 +2663,9 @@ class PresentMember:
     def require_present(self) -> Self:
         return self
 
-    def require_absent(self, reason: str = "A value was supplied where absence is required.") -> None:
+    def require_absent(
+        self, reason: str = "A value was supplied where absence is required."
+    ) -> None:
         raise ValueError(reason)
 
 
@@ -2672,7 +2753,9 @@ class RecordMember(ExternalJsonShape[object], RecordWireValue):
         return FieldCodec.encode_record(value)
 
     @classmethod
-    def project_view(cls, value: object, view: type[ViewExclusion], annotation: object) -> JsonValue:
+    def project_view(
+        cls, value: object, view: type[ViewExclusion], annotation: object
+    ) -> JsonValue:
         return FieldCodec._project_record(value, view)
 
     @classmethod
@@ -2687,6 +2770,101 @@ class RecordMember(ExternalJsonShape[object], RecordWireValue):
     @classmethod
     def schema(cls) -> dict[str, JsonValue]:
         return FieldCodec.record_schema(cls)
+
+
+_CONSTRUCTOR_ARGUMENT_PLANS: WeakKeyDictionary[
+    type[DeclaredRecord], tuple[tuple[FieldPlan, ...], Mapping[str, FieldPlan]]
+] = WeakKeyDictionary()
+
+
+def _constructor_argument_plans(
+    record: type[DeclaredRecord],
+) -> tuple[tuple[FieldPlan, ...], Mapping[str, FieldPlan]]:
+    if record not in _CONSTRUCTOR_ARGUMENT_PLANS:
+        declarations = FieldCodec._record_plan(record).declarations
+        by_name = {plan.name: plan for plan in declarations}
+        positional = tuple(
+            plan for plan in declarations if plan.positional_init
+        )
+        _CONSTRUCTOR_ARGUMENT_PLANS[record] = (positional, types.MappingProxyType(by_name))
+    return _CONSTRUCTOR_ARGUMENT_PLANS[record]
+
+
+_NORMALIZED_RECORD_INITS: WeakSet[type] = WeakSet()
+
+
+def _install_normalized_record_init(record_cls: type[DeclaredRecord]) -> None:
+    if record_cls in _NORMALIZED_RECORD_INITS or not is_dataclass(record_cls):
+        return
+    raw_init = record_cls.__init__
+
+    def _normalized_init(self: DeclaredRecord, *args: object, **kwargs: object) -> None:
+        positional, by_name = _constructor_argument_plans(self.__class__)
+        normalized_args = (
+            *(
+                plan.accept_python_argument(arg)
+                for plan, arg in zip(positional, args, strict=False)
+            ),
+            *args[len(positional) :],
+        )
+        normalized_kwargs = {
+            key: (by_name[key].accept_python_argument(val) if key in by_name else val)
+            for key, val in kwargs.items()
+        }
+        raw_init(self, *normalized_args, **normalized_kwargs)
+
+    record_cls.__init__ = _normalized_init  # type: ignore[method-assign]
+    _NORMALIZED_RECORD_INITS.add(record_cls)
+
+
+def _decode_wire_record(
+    target: type[T],
+    payload: object,
+    *,
+    require_all_fields: bool = False,
+) -> T:
+    normalized = _to_wire_ingress(payload)
+    if require_all_fields:
+        mapping = _require_record_object(normalized)
+        plan = FieldCodec._record_plan(target)
+        missing = sorted(plan.accepted_keys - mapping.keys())
+        if missing:
+            raise MalformedRecord(
+                f"Missing required wire fields for {target.__name__}: {', '.join(missing)}"
+            )
+    return FieldCodec.decode_record(target, normalized)
+
+
+class DeclaredRecord(RecordMember):
+    """Nominal dataclass base deriving constructor validation, FieldCodec wire encoding,
+    JSON Schema, and optional Pydantic v2 integration directly from field annotations."""
+
+    __slots__ = ()
+    _post_validate_hooks: ClassVar[tuple[Callable[..., None], ...]] = ()
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        hooks = list(cls._post_validate_hooks)
+        own_post_init: Callable[..., None] = cls.__post_init__
+        if own_post_init is not DeclaredRecord.__post_init__:
+            if own_post_init not in hooks:
+                hooks.append(own_post_init)
+            cls.__post_init__ = DeclaredRecord.__post_init__  # type: ignore[method-assign]
+        cls._post_validate_hooks = tuple(hooks)
+
+    def __new__(cls, *args: object, **kwargs: object) -> Self:
+        del args, kwargs
+        _install_normalized_record_init(cls)
+        return object.__new__(cls)
+
+    def __post_init__(self) -> None:
+        validate_annotated_dataclass(self)
+        for hook in type(self)._post_validate_hooks:
+            hook(self)
+
+    @classmethod
+    def decode_wire(cls, payload: object, *, require_all_fields: bool = False) -> Self:
+        return _decode_wire_record(cls, payload, require_all_fields=require_all_fields)
 
 
 class FrozenRecordMember(RecordMember):
@@ -2735,7 +2913,7 @@ class TaggedRecordMember(RecordMember):
 
 
 class RepresentedProjection(MroDispatch):
-    """A represented value's view: its wire encoding, unless its declared record is its wire form."""
+    """A represented value's view: its wire encoding, unless its record is its wire form."""
 
     @classmethod
     def of(cls, value: object, view: type[ViewExclusion], annotation: object) -> JsonValue:
@@ -2763,7 +2941,7 @@ class JsonShapeMember:
 
     def __init_subclass__(cls, **options: object) -> None:
         super().__init_subclass__(**options)
-        if not _DeclaredFamilyClass.matches(cls):
+        if not _is_family_class(cls):
             return
         member_key = cls.selection_key()
         if not member_key:
@@ -2802,7 +2980,7 @@ class JsonShapeFamily(AcceptsNull[object], ExternalJsonShape[object], SingleValu
 
     def __init_subclass__(cls, **options: object) -> None:
         super().__init_subclass__(**options)
-        if JsonShapeFamily in cls.__bases__ and not _DeclaredFamilyClass.matches(cls):
+        if JsonShapeFamily in cls.__bases__ and not _is_family_class(cls):
             raise TypeError("A JSON shape family requires a declared family")
         cls._family_owners()
 
@@ -2819,7 +2997,7 @@ class JsonShapeFamily(AcceptsNull[object], ExternalJsonShape[object], SingleValu
         raw_shape = get_origin(annotation) or annotation
         if raw_shape in (tuple, frozenset):
             raw_shape = list
-        shape_classes = _TypeCandidate.classes(raw_shape)
+        shape_classes = _nominal_candidates(_is_type, raw_shape)
         if not shape_classes:
             raise TypeError(f"Unsupported JSON shape declaration: {cls.__name__}")
         shape = shape_classes[0]
@@ -2851,8 +3029,7 @@ class JsonShapeFamily(AcceptsNull[object], ExternalJsonShape[object], SingleValu
     @classmethod
     def schema(cls) -> dict[str, JsonValue]:
         alternatives = [
-            FieldCodec.value_schema(annotation)
-            for _, annotation in cls._family_owners().values()
+            FieldCodec.value_schema(annotation) for _, annotation in cls._family_owners().values()
         ]
         return FieldCodec.alternatives_schema("anyOf", alternatives)
 
@@ -2954,10 +3131,12 @@ class HexDigits(SpelledText):
 
     @classmethod
     def sql_checks(cls, column: str, quote: Callable[[object], str]) -> tuple[str, ...]:
-        return (*super().sql_checks(column, quote),
-                f"length({column}) BETWEEN {cls.minimum_digits()} AND {cls.digits}",
-                f"{column} NOT GLOB '*[^0-9a-f]*'",
-                f"instr({column}, char(0)) = 0")
+        return (
+            *super().sql_checks(column, quote),
+            f"length({column}) BETWEEN {cls.minimum_digits()} AND {cls.digits}",
+            f"{column} NOT GLOB '*[^0-9a-f]*'",
+            f"instr({column}, char(0)) = 0",
+        )
 
     def __init_subclass__(cls, **options: object) -> None:
         super().__init_subclass__(**options)
@@ -3010,9 +3189,7 @@ class NominalSpelling(SpelledText, Generic[_NominalTextT]):
 
     @classmethod
     def decode(cls, value: object) -> _NominalTextT:  # type: ignore[override]
-        return cls.from_text(
-            _StringWireIngress.require_text(value, f"Expected text for {cls.__name__}")
-        )
+        return cls.from_text(_require_wire_text(value, f"Expected text for {cls.__name__}"))
 
     @classmethod
     def encode(cls, value: object) -> str:
@@ -3047,9 +3224,11 @@ class BoundedText(TextRepresentation[str], ValidatedScalar):
 
     @classmethod
     def sql_checks(cls, column: str, quote: Callable[[object], str]) -> tuple[str, ...]:
-        return (*super().sql_checks(column, quote),
-                f"instr({column}, char(0)) = 0",
-                f"length({column}) BETWEEN 1 AND {cls.max_length}")
+        return (
+            *super().sql_checks(column, quote),
+            f"instr({column}, char(0)) = 0",
+            f"length({column}) BETWEEN 1 AND {cls.max_length}",
+        )
 
     @classmethod
     def from_text(cls, value: str) -> str:
@@ -3277,36 +3456,11 @@ class FieldCodec(MroDispatch, Sealed):
         return target.decode_external
 
     @classmethod
-    @cache
     def representation(
         cls, annotation: object,
     ) -> tuple[object, type[FieldRepresentation[object]]]:
-        """The value type and its declared representation, structural when unencoded.
-
-        A declaration's annotation is decoded once, never per value it carries."""
-        metadata: Iterable[object]
-        if get_origin(annotation) is Annotated:
-            target, *metadata = get_args(annotation)
-        else:
-            target, metadata = annotation, ()
-        representations = [
-            item
-            for item in metadata
-            if _TypeCandidate.subclass_of(item, FieldRepresentation)
-        ]
-        if len(representations) > 1:
-            raise TypeError("A field must have one representation")
-        if isinstance(target, TypeAliasType) and target.__name__ == "JsonValue":
-            if representations:
-                return object, representations[0]
-            return object, _JsonValueRepresentation
-        if representations:
-            return target, representations[0]
-        if target is object:
-            return object, _JsonValueRepresentation
-        if _TypeCandidate.subclass_of(target, (NominalText, WireValue)):
-            return target, target.representation()
-        return target, StructuralRepresentation
+        """The value type and its declared representation, structural when unencoded."""
+        return _resolve_representation(annotation)
 
     @classmethod
     def _value_representation(
@@ -3368,7 +3522,7 @@ class FieldCodec(MroDispatch, Sealed):
         free = getattr(hint, "__parameters__", ())
         if free and all(parameter in bound for parameter in free):
             params = tuple(bound[parameter] for parameter in free)
-            method_name = "__class_getitem__" if _TypeCandidate.matches(hint) else "__getitem__"
+            method_name = "__class_getitem__" if _is_type(hint) else "__getitem__"
             return getattr(hint, method_name)(params)
         return hint
 
@@ -3515,7 +3669,7 @@ class FieldCodec(MroDispatch, Sealed):
     def encode_fields(cls, value: object) -> dict[str, object]:
         """Encode declared fields, except ``wire_exclude`` ones, including inside a custom wire
         representation."""
-        return _ObjectWireIngress.require_object(_member_decoders[type(value)].encode(value))
+        return _require_record_object(_member_decoders[type(value)].encode(value))
 
     @overload
     @classmethod
@@ -3538,7 +3692,7 @@ class FieldCodec(MroDispatch, Sealed):
         decoder = _RecordDecoder(target)
         for name, narrowed in field_types.items():
             annotation, _ = cls.representation(cls.field_plan(target, name).annotation)
-            if not any(issubclass(narrowed, base) for base in _TypeCandidate.classes(annotation)):
+            if not any(issubclass(narrowed, base) for base in _nominal_candidates(_is_type, annotation)):
                 raise TypeError(f"{target.__name__}.{name} cannot widen its declared type")
         return (decoder.decode_selected(
             data, {}, field_types=field_types))
@@ -3652,10 +3806,8 @@ class FieldCodec(MroDispatch, Sealed):
 
     @classmethod
     def value_schema(cls, annotation: object) -> dict[str, JsonValue]:
-        """Derive external scalar/array choices from the same decode declarations."""
-        annotation, representation = cls.representation(annotation)
-        return SchemaDefinitions.value(
-            (annotation, representation), lambda: representation.schema_for(annotation))
+        """Derive external scalar, array, and constraint schemas from decode declarations."""
+        return _build_value_schema(annotation)
 
     @classmethod
     def project(cls, value: object, view: type[ViewExclusion], annotation: object = None) -> JsonValue:
@@ -3710,9 +3862,41 @@ class FieldCodec(MroDispatch, Sealed):
 
     @staticmethod
     def projections(declaration: object, view: type[ViewExclusion]) -> types.MappingProxyType[str, Projected]:
-        if not _TypeCandidate.matches(declaration):
+        if not _is_type(declaration):
             return types.MappingProxyType({})
         return _cached_projections(declaration, view)
+
+
+@cache
+def _resolve_representation(
+    annotation: object,
+) -> tuple[object, type[FieldRepresentation[object]]]:
+    unwrapped = (
+        annotation
+        if annotation is JsonValue
+        else unwrap_type_alias(annotation)
+    )
+    metadata: Iterable[object]
+    if get_origin(unwrapped) is Annotated:
+        target, *metadata = get_args(unwrapped)
+    else:
+        target, metadata = unwrapped, ()
+    representations = [
+        item for item in metadata if _is_subclass_candidate(item, FieldRepresentation)
+    ]
+    if len(representations) > 1:
+        raise TypeError("A field must have one representation")
+    if target is JsonValue:
+        if representations:
+            return object, representations[0]
+        return object, _JsonValueRepresentation
+    if representations:
+        return target, representations[0]
+    if target is object:
+        return object, _JsonValueRepresentation
+    if _is_subclass_candidate(target, (NominalText, WireValue)):
+        return target, target.representation()
+    return target, StructuralRepresentation
 
 
 class _StructureProjector(MroDispatch):
@@ -3737,14 +3921,16 @@ class _StructureProjector(MroDispatch):
 
     @handles(tuple)
     @staticmethod
-    def from_tuple(value: tuple[object, ...], view: type[ViewExclusion], annotation: object) -> JsonValue:
+    def from_tuple(
+        value: tuple[object, ...], view: type[ViewExclusion], annotation: object
+    ) -> JsonValue:
         return _StructureProjector._project_sequence(value, view, annotation)
 
     @handles(object)
     @staticmethod
     def other(value: object, view: type[ViewExclusion], annotation: object) -> JsonValue:
         del annotation
-        if not _TypeCandidate.classes(value) and is_dataclass(value):
+        if not _nominal_candidates(_is_type, value) and is_dataclass(value):
             return FieldCodec._project_record(value, view)
         return FieldCodec.encode(value)
 
@@ -3761,7 +3947,8 @@ class _RecordPlan:
     and the schema publishes."""
     accepted_keys: frozenset[str]
     _view_bindings: dict[
-        type[ViewExclusion], tuple[tuple[FieldPlan, str, type[FieldRepresentation[object]]], ...],
+        type[ViewExclusion],
+        tuple[tuple[FieldPlan, str, type[FieldRepresentation[object]]], ...],
     ] = field(default_factory=dict, init=False, compare=False, repr=False)
 
     @cached_property
@@ -3772,8 +3959,11 @@ class _RecordPlan:
     def contributors(self) -> Mapping[str, FieldPlan]:
         """The plan that answers for each wire key: a declared field's own key, or a key an
         inlined record or family contributes."""
-        return {key: plan for plan in (*self.declarations, *self.fields)
-                for key in reversed(plan.wire_keys)}
+        return {
+            key: plan
+            for plan in (*self.declarations, *self.fields)
+            for key in reversed(plan.wire_keys)
+        }
 
     @cached_property
     def record_fields(self) -> tuple[tuple[Field[object], str], ...]:
@@ -3785,7 +3975,8 @@ class _RecordPlan:
         return {plan.name: plan for plan in self.bindings}
 
     def _bindings_for(
-        self, view: type[ViewExclusion],
+        self,
+        view: type[ViewExclusion],
     ) -> tuple[tuple[FieldPlan, str, type[FieldRepresentation[object]]], ...]:
         if view not in self._view_bindings:
             self._view_bindings[view] = tuple(
@@ -3835,10 +4026,14 @@ class _RecordPlan:
 
 
 def _select_field_plan(declared_field: Field[object], annotation: object) -> type[FieldPlan]:
-    claimed = {plan for plan in FieldPlan._concrete_plans() if plan.claims(declared_field, annotation)}
+    claimed = {
+        plan for plan in FieldPlan._concrete_plans() if plan.claims(declared_field, annotation)
+    }
     selected = claimed - {base for plan in claimed for base in plan.__mro__[1:]}
     if len(selected) != 1:
-        raise TypeError(f"Field {declared_field.name} must have exactly one declared field plan: {selected}")
+        raise TypeError(
+            f"Field {declared_field.name} must have exactly one declared field plan: {selected}"
+        )
     return selected.pop()
 
 
@@ -3850,10 +4045,7 @@ def _build_record_plan(record: type) -> _RecordPlan:
         for item in fields(record)
     )
     declared = tuple(
-        recorded
-        for plan in declarations
-        for recorded in plan.recorded()
-        if recorded.declared.init
+        recorded for plan in declarations for recorded in plan.recorded() if recorded.declared.init
     )
     for plan in declared:
         plan.require_wire_key()
@@ -3873,7 +4065,7 @@ def _build_record_plan(record: type) -> _RecordPlan:
             required_keys.extend(keys)
     wire_keys = [key for entry in entries for key in entry.wire_keys]
     if len(set(wire_keys)) != len(wire_keys) or (
-        _DeclaredFamilyClass.matches(record) and record.family_discriminator in wire_keys
+        _is_family_class(record) and record.family_discriminator in wire_keys
     ):
         raise TypeError("Conflicting wire field names.")
     return _RecordPlan(
@@ -3888,14 +4080,16 @@ def _build_record_plan(record: type) -> _RecordPlan:
 def _declared_doc(member: type) -> str:
     """Own class docstring, skipping dataclass-synthesized signatures."""
     raw = vars(member).get("__doc__") or ""
-    doc = inspect.cleandoc(raw) if _StringWireIngress.matches(raw) and raw else ""
+    doc = inspect.cleandoc(raw) if _is_str(raw) and raw else ""
     if not doc or (is_dataclass(member) and doc.startswith(f"{member.__name__}(")):
         return ""
     return doc
 
 
 def _tagged_model_schema(
-    member: type, selector: dict[str, JsonValue], tag: str,
+    member: type,
+    selector: dict[str, JsonValue],
+    tag: str,
 ) -> dict[str, JsonValue]:
     schema = compile_decoder(member).value_schema()
     properties = FieldCodec.decode(dict[str, JsonValue], schema.get("properties", {}))
@@ -3904,7 +4098,9 @@ def _tagged_model_schema(
 
 
 def _build_record_schema(
-    targets: tuple[type, ...], properties: dict[str, JsonValue], required: list[str],
+    targets: tuple[type, ...],
+    properties: dict[str, JsonValue],
+    required: list[str],
 ) -> dict[str, JsonValue]:
     """Build fields once, including an internally supplied family selector."""
     for target in targets:
@@ -3955,11 +4151,7 @@ def _cached_projections(
     declaration: type, view: type[ViewExclusion]
 ) -> types.MappingProxyType[str, Projected]:
     views = frozenset(view.projection_views())
-    visible = {
-        name: member
-        for name, member in Projected.of(declaration)
-        if member.view in views
-    }
+    visible = {name: member for name, member in Projected.of(declaration) if member.view in views}
     return types.MappingProxyType(view.select_projected_fields(visible))
 
 
@@ -4063,8 +4255,12 @@ class _ExactScalarDecoder(_ScalarDecoder[T, type[T]], JsonScalar):
         return value
 
     def decode_array(
-        self, data: list[object], container: Callable[[Iterable[T]], C],
+        self,
+        data: list[object],
+        container: Callable[[Iterable[T]], C],
     ) -> C:
+        if self.constraints:
+            return super().decode_array(data, container)
         target = self.target
         accepted = [item for item in data if item.__class__ is target and self.accepts(item)]
         if len(accepted) == len(data):
@@ -4092,7 +4288,11 @@ class _BytesDecoder(_ScalarDecoder[bytes, type[bytes]], JsonString):
             return b64decode(text, validate=True)
 
     def encode(self, value: object) -> str:
-        raw = _BytesIngress.require_bytes(value)
+        raw = _nominal_require(
+            _is_bytes,
+            value,
+            lambda raw: TypeError(f"Expected bytes, received {raw.__class__.__name__}"),
+        )
         if raw.__class__ is not self.target:
             raise TypeError(f"Expected bytes, received {value.__class__.__name__}")
         return b64encode(raw).decode("ascii")
@@ -4161,12 +4361,19 @@ class _RealDecoder(_NumberDecoder[float]):
     def fits_wire(self, data: object) -> TypeGuard[int | float]:
         return _RealWireShape.matches(data)
 
+    def accept_python(self, value: object) -> object:
+        return float(value) if value.__class__ is int else value
+
     def accepts(self, data: object) -> TypeGuard[float]:
         return self.fits_wire(data) and math.isfinite(data)
 
     def decode_array(
-        self, data: list[object], container: Callable[[Iterable[float]], C],
+        self,
+        data: list[object],
+        container: Callable[[Iterable[float]], C],
     ) -> C:
+        if self.constraints:
+            return ValueDecoder.decode_array(self, data, container)
         accepted = [item for item in data if self.accepts(item)]
         if len(accepted) == len(data):
             return container(accepted)
@@ -4185,10 +4392,10 @@ def _is_exact_json_value(value: object) -> TypeIs[JsonValue]:
     cls = value.__class__
     if cls is float and _RealWireShape.matches(value):
         return math.isfinite(value)
-    if cls is list and _ArrayWireIngress.matches(value):
+    if cls is list and _is_list(value):
         return all(_is_exact_json_value(item) for item in value)
-    if cls is dict and _ObjectWireIngress.matches(value):
-        return all(_StringWireIngress.matches(key) and _is_exact_json_value(item) for key, item in value.items())
+    if cls is dict and _is_dict(value):
+        return all(_is_str(key) and _is_exact_json_value(item) for key, item in value.items())
     return False
 
 
@@ -4207,7 +4414,7 @@ class _JsonValueNormalizer(MroDispatch):
             return value
         result: dict[str, JsonValue] = {}
         for key, item in value.items():
-            if not _StringWireIngress.matches(key):
+            if not _is_str(key):
                 raise ValueError("Expected a JSON value with string keys and finite numbers")
             result[str(key)] = _JsonValueNormalizer.normalize(item)
         return result
@@ -4271,9 +4478,7 @@ class _JsonValueRepresentation(FieldRepresentation[JsonValue]):
         try:
             return _validate_json_value(value)
         except ValueError as error:
-            raise TypeError(
-                "Expected a JSON value with string keys and finite numbers"
-            ) from error
+            raise TypeError("Expected a JSON value with string keys and finite numbers") from error
 
     @classmethod
     def schema(cls) -> dict[str, JsonValue]:
@@ -4316,6 +4521,11 @@ class _UndeclaredWireEncoder(MroDispatch):
             encoded[key] = _UndeclaredWireEncoder.encode_value(item)
         return encoded
 
+    @handles(Mapping)
+    @staticmethod
+    def from_mapping(value: Mapping[object, object]) -> object:
+        return _UndeclaredWireEncoder.from_dict(dict(value))
+
     @handles(FamilyMeta)
     @staticmethod
     def from_family_class(value: type[DeclaredFamily]) -> object:
@@ -4343,7 +4553,9 @@ class _UndeclaredWireComparer(MroDispatch):
     def from_dict(decoder: _UndeclaredDecoder, value: dict[object, object]) -> object:
         if value.__class__ is dict:
             any_decoder = decoder
-            return _PairKeyDictDecoder(dict, any_decoder, any_decoder, (object, object)).compared(value)
+            return _PairKeyDictDecoder(dict, any_decoder, any_decoder, (object, object)).compared(
+                value
+            )
         return compile_decoder(value.__class__).compared(value)
 
     @handles(object)
@@ -4370,7 +4582,7 @@ class _UndeclaredDecoder(_JsonValueRepresentation, ValueDecoder[JsonValue]):
         return _UndeclaredWireComparer.compare_value(self, value)
 
 
-class OtherMemberRecord(MalformedRecord):  # noqa: N818 - names the refused data
+class OtherMemberRecord(MalformedRecord):
     """A record naming no member of the family asked to decode it."""
 
     def preferred_over(self, earlier: MalformedRecord) -> MalformedRecord:
@@ -4381,7 +4593,8 @@ class OtherMemberRecord(MalformedRecord):  # noqa: N818 - names the refused data
 
 
 def _declared_member(
-    family: type[_FamilyT], name: object,
+    family: type[_FamilyT],
+    name: object,
 ) -> type[_FamilyT]:
     """A wire name the family's recorded_member does not resolve is malformed data."""
     try:
@@ -4392,6 +4605,7 @@ def _declared_member(
 
 @dataclass(frozen=True, slots=True)
 class _FamilyNameDecoder(
+    _StringConstructorDecoder[type[DeclaredFamily]],
     _ChoiceDecoder[type[DeclaredFamily]],
     _ScalarDecoder[type[DeclaredFamily], object],
 ):
@@ -4408,7 +4622,7 @@ class _FamilyNameDecoder(
         return data.__class__ is str
 
     def encode(self, value: object) -> str:
-        if not _DeclaredFamilyClass.matches(value):
+        if not _is_family_class(value):
             raise TypeError(f"Expected DeclaredFamily class, received {value!r}")
         return str(value.selection_key())
 
@@ -4445,7 +4659,9 @@ class _FamilyNameDecoder(
         return FieldCodec.external_decoders(self.bound)
 
     def accepts_value(self, value: object) -> bool:
-        return any(self.bound in candidate.__mro__ for candidate in _TypeCandidate.classes(value))
+        return any(
+            self.bound in candidate.__mro__ for candidate in _nominal_candidates(_is_type, value)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -4559,18 +4775,32 @@ class UnionDecoder(_SharedValueEncoder[_ValT_co], _ContextDecoder[_ValT_co]):
         )
 
     @property
-    def editor_annotation(self) -> object:  # type: ignore[override]
+    def editor_annotation(self) -> object:
         return Union[tuple(item.editor_annotation for item in self.alternatives)]  # type: ignore[valid-type]
 
     def argument_options(self, argument: Argument) -> dict[str, object]:
         return self.alternatives[0].argument_options(argument)
 
     def accepts_value(self, value: object) -> bool:
-        return any(alternative.accepts_value(value) for alternative in self.alternatives)
+        return any(alternative._is_accepted(value) for alternative in self.alternatives)
+
+    def accept_python(self, value: object) -> object:
+        if not NullPresence.holds_value(value) or self.accepts_value(value):
+            return value
+        for alternative in self.alternatives:
+            if alternative.accepts_null:
+                continue
+            candidate = alternative.accept_python(value)
+            if candidate is not value and alternative._is_accepted(candidate):
+                return candidate
+        non_null = tuple(alt for alt in self.alternatives if alt.non_null_alternative)
+        if len(non_null) == 1:
+            return non_null[0].accept_python(value)
+        return value
 
     def selected(self, value: object) -> ValueDecoder[_ValT_co]:
         for alternative in self.alternatives:
-            if alternative.accepts_value(value):
+            if alternative._is_accepted(value):
                 return alternative
         raise TypeError(f"Value does not match {self.target}")
 
@@ -4607,11 +4837,13 @@ class UnionDecoder(_SharedValueEncoder[_ValT_co], _ContextDecoder[_ValT_co]):
         return self.decode_bound(data, {})
 
     def decode_bound(self, data: object, context: Mapping[str, object]) -> _ValT_co:
-        return self.decode_candidates(
+        decoded = self.decode_candidates(
             data,
             lambda alternative: alternative.decode_bound(data, context),
             fits=lambda alternative: alternative.fits_wire(data),
         )
+        self._enforce_constraints(decoded)
+        return decoded
 
 
 @cache
@@ -4630,13 +4862,13 @@ class _ArrayDecoder(_SharedValueEncoder[_IterT]):
     items: tuple[ValueDecoder[object], ...]
 
     def field_paths(self, key: str, seen: set[type]) -> tuple[tuple[str, ...], ...]:
-        return tuple(('[]', *path) for item in self.items for path in item.field_paths(key, seen))
+        return tuple(("[]", *path) for item in self.items for path in item.field_paths(key, seen))
 
     def value_schema(self) -> dict[str, JsonValue]:
-        return {"type": "array", "items": FieldCodec.value_schema(self.items[0].target)}
+        return {"type": "array", "items": FieldCodec.value_schema(self.items[0].schema_target)}
 
     def fits_wire(self, data: object) -> TypeIs[list[object]]:
-        return _ArrayWireIngress.matches(data)
+        return _is_list(data)
 
     def shape_refusal(self, data: object) -> MalformedRecord:
         return MalformedRecord("Expected a JSON array.")
@@ -4647,7 +4879,10 @@ class _ArrayDecoder(_SharedValueEncoder[_IterT]):
 
     @classmethod
     def representation_plan(
-        cls, target: object, args: tuple[object, ...], representation: type[FieldRepresentation[object]],
+        cls,
+        target: object,
+        args: tuple[object, ...],
+        representation: type[FieldRepresentation[object]],
     ) -> ValueDecoder[_IterT]:
         del target, args, representation
         return _OpaqueDecoder[_IterT, type](cls.container)
@@ -4662,10 +4897,23 @@ class _ArrayDecoder(_SharedValueEncoder[_IterT]):
         return isinstance(value, self.container)
 
     def encode_shared(self, value: object, encoding: ValueEncoding) -> list[object]:
-        return self.encode_items(_IterableIngress.require_iterable(value), encoding)
+        return self.encode_items(
+            _nominal_require(
+                _is_iterable,
+                value,
+                lambda raw: TypeError(f"Expected iterable, received {raw.__class__.__name__}"),
+            ),
+            encoding,
+        )
 
     def compared(self, value: object) -> list[object]:
-        items = list(_IterableIngress.require_iterable(value))
+        items = list(
+            _nominal_require(
+                _is_iterable,
+                value,
+                lambda raw: TypeError(f"Expected iterable, received {raw.__class__.__name__}"),
+            )
+        )
         return [plan.comparison(item) for plan, item in self.plan_items(items)]
 
     def compile_comparison(self, compiled: set[object]) -> None:
@@ -4682,7 +4930,9 @@ class _ArrayDecoder(_SharedValueEncoder[_IterT]):
         return self.items[0].encode_array(items, encoding)
 
     def decode_items(
-        self, data: object, read: Callable[[ValueDecoder[object], object], object],
+        self,
+        data: object,
+        read: Callable[[ValueDecoder[object], object], object],
     ) -> _IterT:
         if not self.fits_wire(data):
             raise _ArrayDecoder.shape_refusal(self, data)
@@ -4698,7 +4948,17 @@ class _FrozenSetDecoder(_ArrayDecoder[frozenset[object]]):
     container = frozenset
 
     def encode_shared(self, value: object, encoding: ValueEncoding) -> list[object]:
-        return sorted(self.encode_items(_IterableIngress.require_iterable(value), encoding), key=FieldCodec.compact)
+        return sorted(
+            self.encode_items(
+                _nominal_require(
+                    _is_iterable,
+                    value,
+                    lambda raw: TypeError(f"Expected iterable, received {raw.__class__.__name__}"),
+                ),
+                encoding,
+            ),
+            key=FieldCodec.compact,
+        )
 
     def compared(self, value: object) -> list[object]:
         return sorted(super().compared(value), key=repr)
@@ -4714,7 +4974,9 @@ class _TupleDecoder(_ArrayDecoder[tuple[E, ...]], Generic[E]):
     container = tuple
 
     @classmethod
-    def from_annotation(cls, target: object, args: tuple[object, ...]) -> ValueDecoder[tuple[E, ...]]:
+    def from_annotation(
+        cls, target: object, args: tuple[object, ...]
+    ) -> ValueDecoder[tuple[E, ...]]:
         if target is tuple:
             return _VariadicTupleDecoder(target, (compile_decoder(None),))
         if len(args) == 2 and args[1] is Ellipsis:
@@ -4725,6 +4987,12 @@ class _TupleDecoder(_ArrayDecoder[tuple[E, ...]], Generic[E]):
 class _VariadicTupleDecoder(_TupleDecoder[E]):
     """The inherited item decoder applies to every tuple element."""
 
+    def accept_python(self, value: object) -> object:
+        if value.__class__ in (list, tuple):
+            item_plan = self.items[0]
+            return tuple(item_plan.accept_python(item) for item in value)
+        return value
+
     def argument_options(self, argument: Argument) -> dict[str, object]:
         if "nargs" in argument.options:
             return self.items[0].argument_options(argument)
@@ -4732,12 +5000,22 @@ class _VariadicTupleDecoder(_TupleDecoder[E]):
 
 
 class _FixedTupleDecoder(_TupleDecoder[E]):
+    def accept_python(self, value: object) -> object:
+        if value.__class__ in (list, tuple):
+            items = tuple(value)
+            if len(items) == len(self.items):
+                return tuple(
+                    plan.accept_python(item) for plan, item in zip(self.items, items, strict=True)
+                )
+            return items
+        return value
+
     def value_schema(self) -> dict[str, JsonValue]:
         if not self.items:
             return {"type": "array", "maxItems": 0}
         return {
             "type": "array",
-            "prefixItems": [FieldCodec.value_schema(plan.target) for plan in self.items],
+            "prefixItems": [FieldCodec.value_schema(plan.schema_target) for plan in self.items],
             "minItems": len(self.items),
             "maxItems": len(self.items),
         }
@@ -4773,7 +5051,7 @@ _STRICT_JSON_DECODER = json.JSONDecoder(object_pairs_hook=_unique_object)
 
 
 def _object_entries(data: object) -> Iterable[tuple[object, object]]:
-    return _ObjectWireIngress.require_object(data, "Expected a JSON object.").items()
+    return _require_record_object(data, "Expected a JSON object.").items()
 
 
 class _PairEntriesIngress(MroDispatch):
@@ -4791,7 +5069,7 @@ class _PairEntriesIngress(MroDispatch):
     def from_list(rows: list[object]) -> Iterable[tuple[object, object]]:
         pairs: list[tuple[object, object]] = []
         for pair in rows:
-            if not _ArrayWireIngress.matches(pair) or len(pair) != 2:
+            if not _is_list(pair) or len(pair) != 2:
                 raise MalformedRecord("Expected a JSON object or an array of key-value pairs.")
             pairs.append((pair[0], pair[1]))
         return pairs
@@ -4815,7 +5093,7 @@ class _DictDecoder(ValueDecoder[dict[K, V]], Generic[K, V]):
     origins = (dict, Mapping, MutableMapping)
 
     def field_paths(self, key: str, seen: set[type]) -> tuple[tuple[str, ...], ...]:
-        return tuple(('*', *path) for path in self.value.field_paths(key, seen))
+        return tuple(("*", *path) for path in self.value.field_paths(key, seen))
 
     @staticmethod
     @abstractmethod
@@ -4828,7 +5106,9 @@ class _DictDecoder(ValueDecoder[dict[K, V]], Generic[K, V]):
     def from_annotation(cls, target: object, args: tuple[object, ...]) -> ValueDecoder[object]:
         key, value = args or (str, None)
         if key is str:
-            return _StringKeyDictDecoder(target, compile_decoder(str), compile_decoder(value), (key, value))
+            return _StringKeyDictDecoder(
+                target, compile_decoder(str), compile_decoder(value), (key, value)
+            )
         return _PairKeyDictDecoder(
             target,
             compile_decoder(key),
@@ -4838,27 +5118,35 @@ class _DictDecoder(ValueDecoder[dict[K, V]], Generic[K, V]):
 
     @classmethod
     def representation_plan(
-        cls, target: object, args: tuple[object, ...], representation: type[FieldRepresentation[object]],
+        cls,
+        target: object,
+        args: tuple[object, ...],
+        representation: type[FieldRepresentation[object]],
     ) -> ValueDecoder[dict[K, V]]:
         del target, args, representation
         return _OpaqueDecoder[dict[K, V], type](dict)
 
     def accepts_value(self, value: object) -> bool:
         origin_cls = get_origin(self.target) or self.target
-        return _TypeCandidate.matches(origin_cls) and isinstance(value, origin_cls)
+        return _is_type(origin_cls) and isinstance(value, origin_cls)
 
     def compile_comparison(self, compiled: set[object]) -> None:
         self.key.compile_comparison(compiled)
         self.value.compile_comparison(compiled)
 
     def compared(self, value: object) -> list[tuple[object, object]]:
-        mapping = _MappingIngress.require_mapping(value)
+        mapping = _nominal_require(
+            _is_mapping,
+            value,
+            lambda raw: TypeError(f"Expected mapping, received {raw.__class__.__name__}"),
+        )
         pairs = [(self.key.comparison(k), self.value.comparison(v)) for k, v in mapping.items()]
         return sorted(pairs, key=lambda pair: repr(pair[0]))
 
     def decode(self, data: object) -> dict[K, V]:
         return self.decode_entries(
-            data, lambda key: self.key.decode_bound(key, {}),
+            data,
+            lambda key: self.key.decode_bound(key, {}),
             lambda value: self.value.decode_bound(value, {}),
         )
 
@@ -4875,7 +5163,10 @@ class _DictDecoder(ValueDecoder[dict[K, V]], Generic[K, V]):
         """The wire entries, as the key kind spells them: an object or a list of pairs."""
 
     def decode_entries(
-        self, data: object, read_key: Callable[[object], K], read_value: Callable[[object], V],
+        self,
+        data: object,
+        read_key: Callable[[object], K],
+        read_value: Callable[[object], V],
     ) -> dict[K, V]:
         return {read_key(key): read_value(value) for key, value in self.entries(data)}
 
@@ -4885,9 +5176,21 @@ class _DictDecoder(ValueDecoder[dict[K, V]], Generic[K, V]):
         keys: object,
         selections: Mapping[tuple[type, str], object],
     ) -> dict[K, V]:
-        encoded = tuple(FieldCodec.encode(key) for key in _IterableIngress.require_iterable(keys))
-        return {self.key.decode_bound(key, {}): self.value.decode_selected(value, selections)
-                for key, value in self.entries(data) if key in encoded}
+        encoded = tuple(
+            FieldCodec.encode(key)
+            for key in _nominal_require(
+                _is_iterable,
+                keys,
+                lambda raw: TypeError(f"Expected iterable, received {raw.__class__.__name__}"),
+            )
+        )
+        decoded = {
+            self.key.decode_bound(key, {}): self.value.decode_selected(value, selections)
+            for key, value in self.entries(data)
+            if key in encoded
+        }
+        self._enforce_constraints(decoded)
+        return decoded
 
 
 class _ObjectWireDecoder(ValueDecoder[_ValT_co]):
@@ -4896,12 +5199,15 @@ class _ObjectWireDecoder(ValueDecoder[_ValT_co]):
     __slots__ = ()
 
     def fits_wire(self, data: object) -> TypeIs[dict[str, object]]:
-        return _ObjectWireIngress.matches(data)
+        return _is_dict(data)
 
 
 class _StringKeyDictDecoder(_ObjectWireDecoder[dict[str, object]], _DictDecoder[str, object]):
     def value_schema(self) -> dict[str, JsonValue]:
-        return {"type": "object", "additionalProperties": FieldCodec.value_schema(self.arguments[1])}
+        return {
+            "type": "object",
+            "additionalProperties": FieldCodec.value_schema(self.arguments[1]),
+        }
 
     entries = staticmethod(_object_entries)
 
@@ -4910,14 +5216,22 @@ class _StringKeyDictDecoder(_ObjectWireDecoder[dict[str, object]], _DictDecoder[
         return {str(k): v for k, v in entries}
 
     def encode(self, value: object) -> dict[str, object]:
-        mapping = _MappingIngress.require_mapping(value)
+        mapping = _nominal_require(
+            _is_mapping,
+            value,
+            lambda raw: TypeError(f"Expected mapping, received {raw.__class__.__name__}"),
+        )
         return self.wire_mapping((key, self.value.encode(item)) for key, item in mapping.items())
 
     def encode_document(self, value: object) -> dict[str, object]:
-        mapping = _MappingIngress.require_mapping(value)
+        mapping = _nominal_require(
+            _is_mapping,
+            value,
+            lambda raw: TypeError(f"Expected mapping, received {raw.__class__.__name__}"),
+        )
         return {str(key): self.value.encode_document(item) for key, item in mapping.items()}
 
-    def decode_document(self, data: object) -> dict[str, object]:
+    def _decode_document_body(self, data: object) -> dict[str, object]:
         return {
             self.key.decode_bound(key, {}): self.value.decode_document(value)
             for key, value in self.entries(data)
@@ -4926,25 +5240,34 @@ class _StringKeyDictDecoder(_ObjectWireDecoder[dict[str, object]], _DictDecoder[
 
 class _PairKeyDictDecoder(_DictDecoder[K, V]):
     def value_schema(self) -> dict[str, JsonValue]:
-        return {"type": "array", "items": {
+        return {
             "type": "array",
-            "prefixItems": [FieldCodec.value_schema(argument) for argument in self.arguments],
-            "minItems": 2, "maxItems": 2,
-        }}
+            "items": {
+                "type": "array",
+                "prefixItems": [FieldCodec.value_schema(argument) for argument in self.arguments],
+                "minItems": 2,
+                "maxItems": 2,
+            },
+        }
 
     entries = staticmethod(_object_or_pair_entries)
 
     def fits_wire(self, data: object) -> bool:
-        return _ObjectWireIngress.matches(data) or _ArrayWireIngress.matches(data)
+        return _is_dict(data) or _is_list(data)
 
     @staticmethod
     def wire_mapping(entries: Iterable[tuple[object, object]]) -> list[list[object]]:
         return [[key, value] for key, value in entries]
 
     def encode(self, value: object) -> list[list[object]]:
-        mapping = _MappingIngress.require_mapping(value)
-        return self.wire_mapping((self.key.encode(key), self.value.encode(item))
-                                 for key, item in mapping.items())
+        mapping = _nominal_require(
+            _is_mapping,
+            value,
+            lambda raw: TypeError(f"Expected mapping, received {raw.__class__.__name__}"),
+        )
+        return self.wire_mapping(
+            (self.key.encode(key), self.value.encode(item)) for key, item in mapping.items()
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -4957,7 +5280,7 @@ class _TaggedDocumentForm(Generic[_FamilyT]):
         return False
 
     def shape_refusal(self, data: object) -> MalformedRecord:
-        if _ObjectWireIngress.matches(data):
+        if _is_dict(data):
             return MalformedRecord(
                 f"Expected a string family {self.decoder.target.family_discriminator}."
             )
@@ -4991,7 +5314,9 @@ class _LeafDocumentForm(_TaggedDocumentForm[_FamilyT]):
     def decode_document(self, data: object) -> _FamilyT:
         decoded = self.leaf.decode_bound(data, {})
         if not isinstance(decoded, self.decoder.target):
-            raise MalformedRecord(f"Expected {self.decoder.target.__name__}, received {decoded.__class__.__name__}")
+            raise MalformedRecord(
+                f"Expected {self.decoder.target.__name__}, received {decoded.__class__.__name__}"
+            )
         return decoded
 
 
@@ -5004,35 +5329,44 @@ class _FamilyRecordDecoder(_SharedValueEncoder[_FamilyT], _ContextDecoder[_Famil
     def _document(self) -> _TaggedDocumentForm[_FamilyT]:
         """Resolve leaf-vs-family document form lazily so value encoding never walks a
         distributed family's discovery package."""
-        return _LeafDocumentForm(self) if self.target.is_leaf_document() else _TaggedDocumentForm(self)
+        return (
+            _LeafDocumentForm(self) if self.target.is_leaf_document() else _TaggedDocumentForm(self)
+        )
 
     def field_paths(self, key: str, seen: set[type]) -> tuple[tuple[str, ...], ...]:
-        return tuple(path for member in self.target.members_with(self.target)
-                     for path in _member_decoders[member].field_paths(key, seen))
+        return tuple(
+            path
+            for member in self.target.members_with(self.target)
+            for path in _member_decoders[member].field_paths(key, seen)
+        )
 
     def value_schema(self) -> dict[str, JsonValue]:
         return _build_family_schema(self.target)
 
     def tagged(self, data: object) -> TypeGuard[dict[str, object]]:
-        return _ObjectWireIngress.matches(data) and _StringWireIngress.matches(
-            data.get(self.target.family_discriminator)
-        )
+        return _is_dict(data) and _is_str(data.get(self.target.family_discriminator))
 
     def fits_wire(self, data: object) -> bool:
         return self.tagged(data) or self._document().fits_wire(data)
 
     def encode_shared(self, value: object, encoding: ValueEncoding) -> dict[str, object]:
         if not isinstance(value, self.target):
-            raise MalformedRecord(f"Expected {self.target.__name__}, received {value.__class__.__name__}")
-        encoded_body = _ObjectWireIngress.require_object(encoding.encode(_member_decoders[value.__class__], value))
+            raise MalformedRecord(
+                f"Expected {self.target.__name__}, received {value.__class__.__name__}"
+            )
+        encoded_body = _require_record_object(
+            encoding.encode(_member_decoders[value.__class__], value)
+        )
         return {**value.record_tag(), **encoded_body}
 
     def encode_document(self, value: object) -> object:
         if not isinstance(value, self.target):
-            raise MalformedRecord(f"Expected {self.target.__name__}, received {value.__class__.__name__}")
+            raise MalformedRecord(
+                f"Expected {self.target.__name__}, received {value.__class__.__name__}"
+            )
         return self._document().encode_document(value)
 
-    def decode_document(self, data: object) -> _FamilyT:
+    def _decode_document_body(self, data: object) -> _FamilyT:
         return self._document().decode_document(data)
 
     def compared(self, value: object) -> object:
@@ -5043,8 +5377,10 @@ class _FamilyRecordDecoder(_SharedValueEncoder[_FamilyT], _ContextDecoder[_Famil
             _member_decoders[member].compile_comparison(compiled)
 
     def editor_choices(self) -> tuple[tuple[str, object], ...]:
-        return tuple((member.display_label(), {self.target.family_discriminator: member.declared_name})
-                     for member in self.target.members_with(self.target))
+        return tuple(
+            (member.display_label(), {self.target.family_discriminator: member.declared_name})
+            for member in self.target.members_with(self.target)
+        )
 
     def select_editor(self, unrestricted: EditorT, choices: EditorT) -> EditorT:
         members = self.target.members_with(self.target)
@@ -5057,7 +5393,7 @@ class _FamilyRecordDecoder(_SharedValueEncoder[_FamilyT], _ContextDecoder[_Famil
         return {"choices": list(self.target.names())}
 
     def argument_text(self, encoded: object) -> object:
-        return _ObjectWireIngress.require_object(encoded)[self.target.family_discriminator]
+        return _require_record_object(encoded)[self.target.family_discriminator]
 
     def argument_payload(self, text: object) -> object:
         return {self.target.family_discriminator: text}
@@ -5077,12 +5413,17 @@ class _FamilyRecordDecoder(_SharedValueEncoder[_FamilyT], _ContextDecoder[_Famil
         member, payload = self.member(data)
         decoded = _member_decoders[member].decode_bound(payload, context)
         if not isinstance(decoded, self.target):
-            raise MalformedRecord(f"Expected {self.target.__name__}, received {decoded.__class__.__name__}")
+            raise MalformedRecord(
+                f"Expected {self.target.__name__}, received {decoded.__class__.__name__}"
+            )
+        self._enforce_constraints(decoded)
         return decoded
 
 
 @dataclass(frozen=True, slots=True)
-class _RecordDecoder(_ObjectWireDecoder[_ValT_co], _SharedValueEncoder[_ValT_co], _ContextDecoder[_ValT_co]):
+class _RecordDecoder(
+    _ObjectWireDecoder[_ValT_co], _SharedValueEncoder[_ValT_co], _ContextDecoder[_ValT_co]
+):
     """A dataclass record. Its plan is looked up at decode time, so a
     record that contains itself compiles without recursion."""
 
@@ -5113,8 +5454,10 @@ class _RecordDecoder(_ObjectWireDecoder[_ValT_co], _SharedValueEncoder[_ValT_co]
     def compared(self, value: object) -> object:
         # Each compared field compares through its declared type. Value decoders
         # compile per field on demand, so excluded live readers never compile.
-        return tuple((entry.name, entry.value.comparison(entry.current(value)))
-                     for entry in self.compared_fields)
+        return tuple(
+            (entry.name, entry.value.comparison(entry.current(value)))
+            for entry in self.compared_fields
+        )
 
     def compile_comparison(self, compiled: set[object]) -> None:
         if self.target in compiled:
@@ -5127,17 +5470,17 @@ class _RecordDecoder(_ObjectWireDecoder[_ValT_co], _SharedValueEncoder[_ValT_co]
         if self.target in seen:
             return ()
         seen.add(self.target)
-        return tuple(path for entry in self.plan.bindings
-                     for path in entry.field_paths(key, seen))
+        return tuple(path for entry in self.plan.bindings for path in entry.field_paths(key, seen))
 
     def missing_fields(self, data: dict[str, object]) -> dict[str, str]:
-        return {key: f"Missing required fields for {self.target.__name__}: {key}; "
-                     f"fix: {self.plan.contributors[key].fix}"
-                for key in self.plan.required_wire_keys.difference(data)}
+        return {
+            key: f"Missing required fields for {self.target.__name__}: {key}; "
+            f"fix: {self.plan.contributors[key].fix}"
+            for key in self.plan.required_wire_keys.difference(data)
+        }
 
     def unknown_fields(self, data: dict[str, object]) -> tuple[UnknownField, ...]:
         return tuple(UnknownField(self, (key,)) for key in data.keys() - self.plan.accepted_keys)
-
 
     def shape_refusal(self, data: object) -> MalformedRecord:
         if self.fits_wire(data):
@@ -5153,14 +5496,19 @@ class _RecordDecoder(_ObjectWireDecoder[_ValT_co], _SharedValueEncoder[_ValT_co]
         return self.decode_entries(data, self.plan.bindings, {}, context, {})
 
     def decode_selected(
-        self, data: object, selections: Mapping[tuple[type, str], object], *,
+        self,
+        data: object,
+        selections: Mapping[tuple[type, str], object],
+        *,
         context: Mapping[str, object] = {},
         field_types: Mapping[str, type[object]] = types.MappingProxyType({}),
     ) -> _ValT_co:
         return self.decode_entries(data, self.plan.bindings, selections, context, field_types)
 
     def _decode_fast(
-        self, data: dict[str, object], entries: tuple[FieldPlan, ...],
+        self,
+        data: dict[str, object],
+        entries: tuple[FieldPlan, ...],
         context: Mapping[str, object],
     ) -> _ValT_co:
         values: dict[str, object] = {}
@@ -5174,11 +5522,16 @@ class _RecordDecoder(_ObjectWireDecoder[_ValT_co], _SharedValueEncoder[_ValT_co]
                 unknown.extend(entry.unknown_under(refused, self))
         if problems or unknown:
             raise RecordProblems(problems, tuple(unknown))
-        return FieldCodec.construct(self.target, values)
+        constructed = FieldCodec.construct(self.target, values)
+        self._enforce_constraints(constructed)
+        return constructed
 
     def decode_entries(
-        self, data_in: object, entries: tuple[FieldPlan, ...],
-        selections: Mapping[tuple[type, str], object], context: Mapping[str, object],
+        self,
+        data_in: object,
+        entries: tuple[FieldPlan, ...],
+        selections: Mapping[tuple[type, str], object],
+        context: Mapping[str, object],
         field_types: Mapping[str, type[object]],
     ) -> _ValT_co:
         if not self.fits_wire(data_in):
@@ -5197,18 +5550,26 @@ class _RecordDecoder(_ObjectWireDecoder[_ValT_co], _SharedValueEncoder[_ValT_co]
             try:
                 if entry.name in field_types:
                     narrowed = compile_decoder(field_types[entry.name])
-                    values.update(entry.decoded_using(
-                        data, lambda raw: narrowed.decode_bound(raw, context),
-                    ))
+                    values.update(
+                        entry.decoded_using(
+                            data,
+                            lambda raw: narrowed.decode_bound(raw, context),
+                        )
+                    )
                 else:
-                    values.update(entry.decoded_selected(data, selections[key], selections)
-                                  if key in selections else entry.decoded_bound(data, context))
+                    values.update(
+                        entry.decoded_selected(data, selections[key], selections)
+                        if key in selections
+                        else entry.decoded_bound(data, context)
+                    )
             except MalformedRecord as refused:
                 entry.locate(problems, refused)
                 unknown.extend(entry.unknown_under(refused, self))
         if problems or unknown:
             raise RecordProblems(problems, tuple(unknown))
-        return FieldCodec.construct(target, values)
+        constructed = FieldCodec.construct(target, values)
+        self._enforce_constraints(constructed)
+        return constructed
 
 
 @dataclass(frozen=True, slots=True)
@@ -5224,7 +5585,11 @@ class _BaseEnumDecoder(ValueDecoder[Enum]):
     @classmethod
     def from_annotation(cls, target: object, args: tuple[object, ...]) -> ValueDecoder[Enum]:
         del args
-        enum_cls = _EnumClass.require_enum(target)
+        enum_cls = _nominal_require(
+            _is_enum_class,
+            target,
+            lambda raw: UnsupportedFieldType(f"Unsupported Enum type: {raw}"),
+        )
         value_types = tuple(dict.fromkeys(member.value.__class__ for member in enum_cls))
         return cls(enum_cls, UnionDecoder.for_members(value_types))
 
@@ -5253,10 +5618,114 @@ class _IntFlagDecoder(_BaseEnumDecoder):
     origins = (IntFlag,)
 
 
-@lru_cache(maxsize=None)
+class _ConstraintExtractor(MroDispatch):
+    @handles(Interval, Len)
+    def grouped(self, item: Interval | Len, found: list[object]) -> object:
+        found.extend(item)
+        return self.DISCARD
+
+    @handles(BaseMetadata, AnnotationChoices)
+    def atomic(self, item: object, found: list[object]) -> object:
+        found.append(item)
+        return self.DISCARD
+
+    @handles(object)
+    def ignore(self, item: object, found: list[object]) -> object:
+        del item, found
+        return self.DISCARD
+
+
+_CONSTRAINT_EXTRACTOR = _ConstraintExtractor()
+
+
+class _ConstraintSchema(MroDispatch):
+    @handles(Ge)
+    def ge(self, item: Ge, schema: dict[str, JsonValue]) -> object:
+        schema.update({"minimum": FieldCodec.encode(item.ge)})
+        return self.DISCARD
+
+    @handles(Gt)
+    def gt(self, item: Gt, schema: dict[str, JsonValue]) -> object:
+        schema.update({"exclusiveMinimum": FieldCodec.encode(item.gt)})
+        return self.DISCARD
+
+    @handles(Le)
+    def le(self, item: Le, schema: dict[str, JsonValue]) -> object:
+        schema.update({"maximum": FieldCodec.encode(item.le)})
+        return self.DISCARD
+
+    @handles(Lt)
+    def lt(self, item: Lt, schema: dict[str, JsonValue]) -> object:
+        schema.update({"exclusiveMaximum": FieldCodec.encode(item.lt)})
+        return self.DISCARD
+
+    @handles(MinLen)
+    def min_len(self, item: MinLen, schema: dict[str, JsonValue]) -> object:
+        key = "minItems" if schema.get("type") == "array" else "minLength"
+        schema.update({key: item.min_length})
+        return self.DISCARD
+
+    @handles(MaxLen)
+    def max_len(self, item: MaxLen, schema: dict[str, JsonValue]) -> object:
+        key = "maxItems" if schema.get("type") == "array" else "maxLength"
+        schema.update({key: item.max_length})
+        return self.DISCARD
+
+    @handles(AnnotationChoices)
+    def choices(self, item: AnnotationChoices, schema: dict[str, JsonValue]) -> object:
+        schema.update({"enum": [FieldCodec.encode(choice) for choice in item.choices()]})
+        return self.DISCARD
+
+    @handles(object)
+    def ignore(self, item: object, schema: dict[str, JsonValue]) -> object:
+        del item, schema
+        return self.DISCARD
+
+
+_CONSTRAINT_SCHEMA = _ConstraintSchema()
+
+
+@cache
+def _extract_value_constraints(annotation: object) -> tuple[object, ...]:
+    unwrapped = unwrap_type_alias(annotation)
+    if get_origin(unwrapped) is not Annotated:
+        return ()
+    inner, *metadata = get_args(unwrapped)
+    found: list[object] = list(_extract_value_constraints(inner))
+    for item in metadata:
+        _CONSTRAINT_EXTRACTOR.dispatch_sync(item, found)
+    return tuple(found)
+
+
+def _apply_constraint_schemas(
+    base_schema: dict[str, JsonValue],
+    constraints: tuple[object, ...],
+) -> dict[str, JsonValue]:
+    if not constraints:
+        return base_schema
+    patched = dict(base_schema)
+    for item in constraints:
+        _CONSTRAINT_SCHEMA.dispatch_sync(item, patched)
+    return patched
+
+
+def _build_value_schema(annotation: object) -> dict[str, JsonValue]:
+    constraints = _extract_value_constraints(annotation)
+    declared, representation = FieldCodec.representation(annotation)
+    return SchemaDefinitions.value(
+        (declared, representation, constraints),
+        lambda: _apply_constraint_schemas(representation.schema_for(declared), constraints),
+    )
+
+
+@cache
 def _compile_decoder(annotation: object) -> ValueDecoder[object]:
     declared, representation = FieldCodec.representation(annotation)
-    return representation.decoder_for(annotation, declared)
+    decoder = representation.decoder_for(annotation, declared)
+    constraints = _extract_value_constraints(annotation)
+    if constraints:
+        return replace(decoder, constraints=constraints, constrained_annotation=annotation)
+    return decoder
 
 
 @overload
@@ -5278,7 +5747,7 @@ def _structural_decoder(annotation: object) -> ValueDecoder[object]:
         pass
     else:
         return decoder.from_annotation(annotation, get_args(annotation))
-    for family_cls in _DeclaredFamilyClass.classes(annotation):
+    for family_cls in _nominal_candidates(_is_family_class, annotation):
         return _FamilyRecordDecoder(family_cls)
     return _member_decoders[annotation]
 
@@ -5339,7 +5808,7 @@ class ReportedError(Exception):
         table = cls._reporting_table()
         module, _, name = kind.rpartition(".")
         candidate = vars(sys.modules[module]).get(name) if module in sys.modules else _UNDECLARED
-        for loaded_cls in _TypeCandidate.classes(candidate):
+        for loaded_cls in _nominal_candidates(_is_type, candidate):
             standing = next(
                 (table[base] for base in loaded_cls.__mro__ if base in table),
                 reported,
@@ -5354,8 +5823,14 @@ class ReportedError(Exception):
 
     def __reduce__(
         self,
-    ) -> tuple[Callable[..., ReportedError], tuple[str, str, type[BaseException]], dict[str, object]]:
-        return ReportedError.report, (self.kind, self.message, self.__class__.reports), self.__dict__
+    ) -> tuple[
+        Callable[..., ReportedError], tuple[str, str, type[BaseException]], dict[str, object]
+    ]:
+        return (
+            ReportedError.report,
+            (self.kind, self.message, self.__class__.reports),
+            self.__dict__,
+        )
 
     def __str__(self) -> str:
         return f"{self.kind}: {self.message}"
@@ -5502,7 +5977,7 @@ class _ExceptionDecoder(ValueDecoder[BaseException]):
 def _is_pydantic_model_class(target: object) -> TypeIs[type[PydanticWireValue]]:
     return any(
         base_model in target_cls.__mro__
-        for target_cls in _TypeCandidate.classes(target)
+        for target_cls in _nominal_candidates(_is_type, target)
         for base_model in _pydantic_base_models()
     )
 
@@ -5512,7 +5987,7 @@ class _MemberDecoders(dict[object, ValueDecoder[object]]):
         decoder: ValueDecoder[object]
         if _is_pydantic_model_class(target):
             decoder = _PydanticDecoder(target)
-        elif _TypeCandidate.matches(target) and is_dataclass(target):
+        elif _is_type(target) and is_dataclass(target):
             decoder = _RecordDecoder(target)
         else:
             raise UnsupportedFieldType(f"Unsupported JSON type: {target}")
