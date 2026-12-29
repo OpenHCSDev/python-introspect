@@ -1,18 +1,19 @@
-from dataclasses import dataclass, field
 import math
 import os
-from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Annotated, ClassVar, Generic, TypeVar
 
 import pytest
+from annotated_types import Ge, Gt, Interval, Len, MinLen, Predicate
 from metaclass_registry.declared_family import DeclaredFamily
 
 from python_introspect.nominal import (
-    Absorbs,
     AbsolutePathText,
+    Absorbs,
     AcceptsNull,
     Accumulates,
     BoundedText,
@@ -20,28 +21,27 @@ from python_introspect.nominal import (
     CapturedJsonArray,
     CapturedJsonObject,
     DeclaredError,
+    DeclaredRecord,
     ErrorRecord,
     ExternalJsonShape,
     FieldCodec,
     FrozenRecordMember,
+    GitCommitText,
     Id128,
     IdentifierText,
     JsonShapeFamily,
     JsonShapeMember,
     JsonValue,
     MalformedRecord,
-    GitCommitText,
-    TimestampText,
     NominalSpelling,
     NominalText,
     NullMember,
     NullWireValue,
     PathText,
     PresentMember,
+    RecordedTimestamp,
     RecordMember,
     RecordProblems,
-    RecordWireValue,
-    RecordedTimestamp,
     ReportedError,
     ReportedFileNotFoundError,
     ReportedKeyError,
@@ -54,13 +54,12 @@ from python_introspect.nominal import (
     SingleFieldValue,
     SnapshotExclude,
     SnapshotName,
-    SubclassUnion,
     TaggedRecordMember,
     TaggedUnion,
     TextDigest,
+    TimestampText,
     UnitFuture,
     UnitTask,
-    ViewExclusion,
     WireAbsentNone,
     WireBind,
     WireChoices,
@@ -162,7 +161,9 @@ class CustomAttachmentScope(AcceptsNull[object], ExternalJsonShape[object], Null
     @classmethod
     def wire_structure(cls, structural: object) -> object:
         del structural
-        return FieldCodec.value_decoder(type(None)) if hasattr(FieldCodec, "value_decoder") else None
+        return (
+            FieldCodec.value_decoder(type(None)) if hasattr(FieldCodec, "value_decoder") else None
+        )
 
     @classmethod
     def from_wire(cls, data: object) -> "CustomAttachmentScope":
@@ -389,6 +390,7 @@ def test_json_shape_family_and_captured_json() -> None:
         FieldCodec.decode(SelectiveShape, "not-owned")
 
     with pytest.raises(TypeError, match="Two LedgerCell owners"):
+
         @dataclass(frozen=True)
         class DuplicateTextCell(LedgerCell):
             value: str
@@ -591,3 +593,257 @@ def test_optional_pydantic_integration() -> None:
     wire = FieldCodec.encode_record(holder)
     assert wire == {"model": {"name": "alpha", "score": 9}}
     assert FieldCodec.decode(ModelHolder, wire) == holder
+
+
+class SampleMode(DeclaredFamily, affix="Mode"):
+    pass
+
+
+class FastMode(SampleMode):
+    pass
+
+
+class SafeMode(SampleMode):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _ModeSelectionRecord:
+    mode: type[SampleMode] = FastMode
+
+
+def test_declared_family_class_field_roundtrip_and_schema() -> None:
+    record = _ModeSelectionRecord(mode=SafeMode)
+    encoded = FieldCodec.encode(record, _ModeSelectionRecord)
+    assert encoded == {"mode": "safe"}
+    assert FieldCodec.decode(_ModeSelectionRecord, encoded) == record
+    schema = FieldCodec.value_schema(_ModeSelectionRecord)
+    assert "properties" in schema
+
+
+NonBlankText = Annotated[str, MinLen(1), Predicate(str.strip)]
+PositiveFloat = Annotated[float, Gt(0)]
+NonNegativeInt = Annotated[int, Ge(0)]
+
+
+@dataclass(frozen=True, slots=True)
+class _DerivedViewportRecord(DeclaredRecord):
+    center: tuple[float, float, float]
+    zoom: PositiveFloat
+    dims: tuple[NonNegativeInt, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _DerivedBoundsRecord(DeclaredRecord):
+    bounds: tuple[float, float]
+    label: NonBlankText = "main"
+
+    def __post_init__(self) -> None:
+        if self.bounds[0] >= self.bounds[1]:
+            raise ValueError("Lower bound must precede upper bound.")
+
+
+def test_declared_record_derives_constructor_wire_and_schema_constraints() -> None:
+    viewport = _DerivedViewportRecord(center=(0, -2.5, 4.25), zoom=3, dims=[2, 0, 4])
+    assert viewport.center == (0.0, -2.5, 4.25)
+    assert type(viewport.center[0]) is float
+    assert type(viewport.zoom) is float
+    assert viewport.dims == (2, 0, 4)
+
+    wire = viewport.to_wire()
+    assert wire == {"center": [0.0, -2.5, 4.25], "zoom": 3.0, "dims": [2, 0, 4]}
+    assert _DerivedViewportRecord.from_wire(wire) == viewport
+    assert _DerivedViewportRecord.decode_wire(
+        {"center": (1, 2, 3), "zoom": 2}
+    ) == _DerivedViewportRecord(center=(1.0, 2.0, 3.0), zoom=2.0)
+    with pytest.raises(MalformedRecord, match="dims"):
+        _DerivedViewportRecord.decode_wire(
+            {"center": (1, 2, 3), "zoom": 2},
+            require_all_fields=True,
+        )
+
+    schema = FieldCodec.value_schema(_DerivedViewportRecord)
+    props = schema["properties"]
+    assert isinstance(props, dict)
+    assert props["zoom"] == {"type": "number", "exclusiveMinimum": 0}
+    assert props["dims"] == {
+        "type": "array",
+        "items": {"type": "integer", "minimum": 0},
+        "default": [],
+    }
+
+    for bad_center in ((0, True, 2), (0, 1, float("nan")), (0, 1, float("inf")), (0, 1)):
+        with pytest.raises((TypeError, ValueError)):
+            _DerivedViewportRecord(center=bad_center, zoom=1.0)  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError):
+        _DerivedViewportRecord(center=(0, 1, 2), zoom=True)
+    with pytest.raises(ValueError):
+        _DerivedViewportRecord(center=(0, 1, 2), zoom=0)
+    with pytest.raises(ValueError):
+        _DerivedViewportRecord(center=(0, 1, 2), zoom=1, dims=(2, -1))
+    with pytest.raises(MalformedRecord):
+        FieldCodec.decode(_DerivedViewportRecord, {"center": [0, 1, 2], "zoom": 0})
+    with pytest.raises(MalformedRecord):
+        FieldCodec.decode(_DerivedViewportRecord, {"center": [0, 1, 2], "zoom": 1, "dims": [1, -3]})
+
+    bounds = _DerivedBoundsRecord(bounds=(-10, 100), label="intensity")
+    assert FieldCodec.decode(_DerivedBoundsRecord, bounds.to_wire()) == bounds
+    with pytest.raises(ValueError, match="Lower bound"):
+        _DerivedBoundsRecord(bounds=(5, 5))
+    with pytest.raises(ValueError):
+        _DerivedBoundsRecord(bounds=(0, 5), label="   ")
+
+    interval_type = Annotated[int, Interval(ge=2, lt=10)]
+    len_type = Annotated[list[int], Len(1, 3)]
+    assert FieldCodec.value_schema(interval_type) == {
+        "type": "integer",
+        "minimum": 2,
+        "exclusiveMaximum": 10,
+    }
+    assert FieldCodec.value_schema(len_type) == {
+        "type": "array",
+        "items": {"type": "integer"},
+        "minItems": 1,
+        "maxItems": 3,
+    }
+    assert FieldCodec.decode(interval_type, 5) == 5
+    with pytest.raises(MalformedRecord):
+        FieldCodec.decode(interval_type, 10)
+    with pytest.raises(MalformedRecord):
+        FieldCodec.decode(len_type, [])
+
+
+def test_external_json_shape_derives_generic_pydantic_schema_and_validation() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    adapter = pydantic.TypeAdapter(_DerivedViewportRecord)
+    native = _DerivedViewportRecord((1, 2, 3), 2.5, (4, 8))
+    assert adapter.validate_python(native) is native
+    assert adapter.validate_python({"center": [0, 1, 2], "zoom": 3}) == _DerivedViewportRecord(
+        (0, 1, 2), 3
+    )
+    assert adapter.dump_python(native, mode="json") == {
+        "center": [1.0, 2.0, 3.0],
+        "zoom": 2.5,
+        "dims": [4, 8],
+    }
+    json_schema = adapter.json_schema()
+    assert set(json_schema["properties"]) == {"center", "zoom", "dims"}
+
+    for bad_payload in (
+        {"center": [0, True, 2], "zoom": 1},
+        {"center": [0, 1, 2], "zoom": True},
+        {"center": [0, 1, 2], "zoom": 0},
+        {"center": [0, 1, 2], "zoom": 1, "unknown": 9},
+    ):
+        with pytest.raises(pydantic.ValidationError):
+            adapter.validate_python(bad_payload)
+
+    class _OuterModel(pydantic.BaseModel):
+        viewport: _DerivedViewportRecord
+        bounds: _DerivedBoundsRecord
+
+    outer = _OuterModel.model_validate(
+        {
+            "viewport": {"center": (0, 1, 2), "zoom": 1.5},
+            "bounds": _DerivedBoundsRecord((-5, 5)),
+        }
+    )
+    assert outer.viewport == _DerivedViewportRecord((0.0, 1.0, 2.0), 1.5)
+    assert outer.bounds == _DerivedBoundsRecord((-5.0, 5.0))
+    assert "viewport" in _OuterModel.model_json_schema()["properties"]
+
+
+class _SampleToken(NominalText):
+    pass
+
+
+class _SampleTokenSpelling(NominalSpelling[_SampleToken]):
+    spelling = re.compile(r"tok_[a-z0-9]+")
+
+
+@dataclass(frozen=True, slots=True)
+class _Rung5UnifiedRecord(DeclaredRecord):
+    token: _SampleToken
+    mode: type[SampleMode] = FastMode
+    weights: tuple[PositiveFloat, NonNegativeInt] = (1.0, 0)
+    scores: dict[NonBlankText, NonNegativeInt] = field(default_factory=dict)
+
+
+def test_native_value_decoder_constraints_and_constructor_admission() -> None:
+    import python_introspect.nominal.field_codec as fc_mod
+
+    for deleted_slop in (
+        "_ConstrainedDecoder",
+        "_ConstructorValueNormalizer",
+        "_FloatConstructorNormalizer",
+        "_TupleConstructorNormalizer",
+        "_PydanticWireIngress",
+    ):
+        assert not hasattr(fc_mod, deleted_slop), f"{deleted_slop} should be deleted"
+
+    rec = _Rung5UnifiedRecord(
+        token="tok_alpha1",  # type: ignore[arg-type]
+        mode="safe",  # type: ignore[arg-type]
+        weights=[2, 5],  # type: ignore[arg-type]
+        scores={"loss": 3, "acc": 9},
+    )
+    assert isinstance(rec.token, _SampleToken)
+    assert rec.token == "tok_alpha1"
+    assert rec.mode is SafeMode
+    assert rec.weights == (2.0, 5)
+    assert type(rec.weights[0]) is float
+
+    # Fixed-tuple prefixItems schema preserves element constraints
+    schema = FieldCodec.value_schema(_Rung5UnifiedRecord)
+    props = schema["properties"]
+    assert isinstance(props, dict)
+    weights_schema = props["weights"]
+    assert isinstance(weights_schema, dict)
+    assert weights_schema["prefixItems"] == [
+        {"type": "number", "exclusiveMinimum": 0},
+        {"type": "integer", "minimum": 0},
+    ]
+
+    # Constrained decode_keys (selective mapping decode) enforces key & value constraints
+    selected = FieldCodec.decode_selected(
+        _Rung5UnifiedRecord,
+        {
+            "token": "tok_alpha1",
+            "mode": "fast",
+            "weights": [1.5, 2],
+            "scores": {"loss": 4, "skip": 99},
+        },
+        {(_Rung5UnifiedRecord, "scores"): ("loss",)},
+        fields=("token", "scores"),
+    )
+    assert selected.scores == {"loss": 4}
+
+    with pytest.raises(MalformedRecord):
+        FieldCodec.decode_selected(
+            _Rung5UnifiedRecord,
+            {
+                "token": "tok_alpha1",
+                "scores": {"   ": 4},
+            },
+            {(_Rung5UnifiedRecord, "scores"): ("   ",)},
+            fields=("token", "scores"),
+        )
+    with pytest.raises(MalformedRecord):
+        FieldCodec.decode_selected(
+            _Rung5UnifiedRecord,
+            {
+                "token": "tok_alpha1",
+                "scores": {"loss": -1},
+            },
+            {(_Rung5UnifiedRecord, "scores"): ("loss",)},
+            fields=("token", "scores"),
+        )
+
+    # Constrained union arm selection encodes & decodes cleanly
+    SignedSplit = Annotated[int, Ge(10)] | Annotated[int, Ge(0)]
+    assert FieldCodec.encode(15, SignedSplit) == 15
+    assert FieldCodec.decode(SignedSplit, 15) == 15
+    with pytest.raises(MalformedRecord):
+        FieldCodec.decode(SignedSplit, -1)
