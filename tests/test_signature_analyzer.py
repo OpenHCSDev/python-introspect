@@ -217,7 +217,7 @@ class TestSignatureAnalyzer:
         @dataclass
         class Config:
             items: List[str] = field(default_factory=list)
-            settings: Dict[str, Any] = field(default_factory=dict)
+            settings: Dict[str, object] = field(default_factory=dict)
 
         analyzer = SignatureAnalyzer()
         params = analyzer.analyze(Config)
@@ -341,7 +341,7 @@ class TestSignatureAnalyzer:
         def func(
             items: List[str],
             mapping: Dict[str, int],
-            data: Optional[List[Dict[str, Any]]] = None
+            data: Optional[List[Dict[str, object]]] = None
         ):
             pass
 

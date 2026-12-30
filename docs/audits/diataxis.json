@@ -1,0 +1,134 @@
+[
+  {
+    "audience": [
+      "Python developers"
+    ],
+    "authority": [
+      {
+        "path": "src/python_introspect/__init__.py",
+        "role": "Public package exports and version authority.",
+        "sha256": "964598ca3ca347ee2894a6278d4195ed57416309159dc13e25bbb2979dca5c57"
+      }
+    ],
+    "diataxis": "tutorial",
+    "disposition": "keep",
+    "findings": [],
+    "path": "README.md",
+    "source_sha256": "059dcfaafc0b2222e8e64b7fe072d24bddfb5a347a6f25113e715ed7946e44a1",
+    "user_need": "Install python-introspect and inspect callable parameters and docstrings.",
+    "validation": [
+      "release-ops validate-docs",
+      "release-ops build-docs"
+    ]
+  },
+  {
+    "audience": [
+      "New library users"
+    ],
+    "authority": [
+      {
+        "path": "src/python_introspect/signature_analyzer.py",
+        "role": "SignatureAnalyzer and ParameterInfo implementation.",
+        "sha256": "20fbf1b8e648ec7df087cfb7ae980f152fcbbc6f7c4737deebc76e9e9a02c172"
+      }
+    ],
+    "diataxis": "tutorial",
+    "disposition": "keep",
+    "findings": [],
+    "path": "docs/source/index.rst",
+    "source_sha256": "63f46ce920b1c34b3c48fff239f45dce9496d4b46830380bad8618c2d10a873c",
+    "user_need": "Analyze a callable signature and inspect parameter metadata in a first session.",
+    "validation": [
+      "release-ops validate-docs",
+      "release-ops build-docs"
+    ]
+  },
+  {
+    "audience": [
+      "Framework authors"
+    ],
+    "authority": [
+      {
+        "path": "src/python_introspect/unified_parameter_analyzer.py",
+        "role": "UnifiedParameterAnalyzer and parameter exclusion hooks.",
+        "sha256": "4bbafff96c165a4edae9f909b789b8f31233fcb723d0e5ae94fa00e4c8502d99"
+      }
+    ],
+    "diataxis": "how-to",
+    "disposition": "keep",
+    "findings": [],
+    "path": "docs/source/extensions.rst",
+    "source_sha256": "cd50883eb7b31ac94ea55b1dc662a637e844626c1950cdfc2c0cd211e776ac0a",
+    "user_need": "Register forward-reference namespace providers, proxy type resolvers, and wrapper targets.",
+    "validation": [
+      "release-ops validate-docs",
+      "release-ops build-docs"
+    ]
+  },
+  {
+    "audience": [
+      "Contributors"
+    ],
+    "authority": [
+      {
+        "path": "pyproject.toml",
+        "role": "Package extras, pytest settings, and release-ops configuration.",
+        "sha256": "c5b0605e09c6f33174bf00e890ae6259d5407f91bc9ae49397930e5a02944338"
+      }
+    ],
+    "diataxis": "how-to",
+    "disposition": "keep",
+    "findings": [],
+    "path": "docs/source/development.rst",
+    "source_sha256": "fb7c848d6d5b1ee40acf259a306a20f7380c4e6928e76df938978b565e6d416c",
+    "user_need": "Run tests, type checks, and strict Sphinx documentation validation locally.",
+    "validation": [
+      "release-ops validate-docs",
+      "release-ops build-docs"
+    ]
+  },
+  {
+    "audience": [
+      "Maintainers and DTO designers"
+    ],
+    "authority": [
+      {
+        "path": "src/python_introspect/dataclass_projection.py",
+        "role": "dataclass_from_mapping and project_dataclass boundary projection logic.",
+        "sha256": "7461e57c6f40c2b008a2ee3de459ac3ef1d5e0ea7c243cc6bbb5bf5b2858a818"
+      }
+    ],
+    "diataxis": "explanation",
+    "disposition": "keep",
+    "findings": [],
+    "path": "docs/source/derived-field-decoding.rst",
+    "source_sha256": "101cc1878d97244a2796015ad50947681e8912f2b70b935b678b34cbe69200b5",
+    "user_need": "Understand why dataclass_from_mapping validates init=False derived fields against constructed values.",
+    "validation": [
+      "release-ops validate-docs",
+      "release-ops build-docs"
+    ]
+  },
+  {
+    "audience": [
+      "Library consumers"
+    ],
+    "authority": [
+      {
+        "path": "src/python_introspect/public_api.py",
+        "role": "Exported public API definitions.",
+        "sha256": "b9ee85614ca83e6f68269173212e6da603680ed17dca84f3c5d56b4f4cd4379a"
+      }
+    ],
+    "diataxis": "reference",
+    "disposition": "keep",
+    "findings": [],
+    "path": "docs/source/api.rst",
+    "source_sha256": "9a009ea0b2da9fb6a74574c5cb774c058c70309e04744749f5e028aeec776be4",
+    "user_need": "Look up every symbol in python_introspect.__all__ and live ParameterInfo fields.",
+    "validation": [
+      "release-ops validate-docs",
+      "release-ops build-docs"
+    ]
+  }
+]

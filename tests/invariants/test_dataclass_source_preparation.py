@@ -12,10 +12,10 @@ import pytest
 from python_introspect import SignatureAnalyzer
 
 
-def _load_module(monkeypatch, name, path):
+def _load_module(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, name, module)
+    sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -113,7 +113,7 @@ def test_optional_and_required_field_semantics_survive_preparation():
     assert not result["inherited"].is_required
 
 
-def test_source_lookup_uses_qualified_nested_and_decorated_classes(tmp_path, monkeypatch):
+def test_source_lookup_uses_qualified_nested_and_decorated_classes(tmp_path):
     path = tmp_path / "declarations.py"
     path.write_text('''from dataclasses import dataclass
 
@@ -137,7 +137,7 @@ def factory():
         "Local documentation"
     return Inner
 ''')
-    module = _load_module(monkeypatch, "qualified_source_preparation", path)
+    module = _load_module("qualified_source_preparation", path)
     for declaration in (module.Outer, module.Outer.Inner, module.factory()):
         SignatureAnalyzer.prepare_dataclass_declaration(declaration)
         assert SignatureAnalyzer._dataclass_source(declaration).source == inspect.getsource(declaration)
@@ -153,7 +153,7 @@ def factory():
     assert SignatureAnalyzer._extract_inline_field_docs(module.factory()) == {}
 
 
-def test_warmed_lookup_observes_changed_file_content_and_qualname(tmp_path, monkeypatch):
+def test_warmed_lookup_observes_changed_file_content_and_qualname(tmp_path):
     path = tmp_path / "declarations.py"
     source = '''from dataclasses import dataclass
 @dataclass
@@ -166,7 +166,7 @@ class Second:
     "Second documentation"
 '''
     path.write_text(source)
-    module = _load_module(monkeypatch, "live_source_preparation", path)
+    module = _load_module("live_source_preparation", path)
     SignatureAnalyzer.prepare_dataclass_declaration(module.First)
     module.First.__qualname__ = "Second"
     assert SignatureAnalyzer._dataclass_source(module.First).source == inspect.getsource(module.First)
@@ -176,7 +176,7 @@ class Second:
     assert SignatureAnalyzer._extract_inline_field_docs(module.First) == {"value": "Changed documentation"}
 
 
-def test_loader_source_is_read_at_original_observation_point(tmp_path, monkeypatch):
+def test_loader_source_is_read_at_original_observation_point(tmp_path):
     class Loader:
         source = 'from dataclasses import dataclass\n@dataclass\nclass Loaded:\n    value:int=1\n    "Original documentation"\n'
 
@@ -187,7 +187,7 @@ def test_loader_source_is_read_at_original_observation_point(tmp_path, monkeypat
     module = types.ModuleType("loader_source_preparation")
     module.__file__ = str(tmp_path / "not_on_disk.py")
     module.__loader__ = loader
-    monkeypatch.setitem(sys.modules, module.__name__, module)
+    sys.modules[module.__name__] = module
     exec(compile(loader.source, module.__file__, "exec"), module.__dict__)
     SignatureAnalyzer.prepare_dataclass_declaration(module.Loaded)
     loader.source = loader.source.replace("Original documentation", "Current documentation")
@@ -196,7 +196,7 @@ def test_loader_source_is_read_at_original_observation_point(tmp_path, monkeypat
     assert SignatureAnalyzer._extract_inline_field_docs(module.Loaded) == {"value": "Current documentation"}
 
 
-def test_generated_type_keeps_original_fallback_without_inventing_source(tmp_path, monkeypatch):
+def test_generated_type_keeps_original_fallback_without_inventing_source(tmp_path):
     path = tmp_path / "declarations.py"
     path.write_text('''from dataclasses import dataclass
 @dataclass
@@ -204,7 +204,7 @@ class Public:
     value: int = 1
     "Public documentation"
 ''')
-    module = _load_module(monkeypatch, "generated_source_preparation", path)
+    module = _load_module("generated_source_preparation", path)
     generated = dataclasses.make_dataclass("Public", [("value", int, 1)])
     generated.__module__ = module.__name__
     generated.__qualname__ = "GeneratedPublic"
@@ -222,46 +222,58 @@ def test_missing_source_keeps_original_error():
     assert SignatureAnalyzer._extract_inline_field_docs(int) == {}
 
 
-def test_preparation_derives_raw_schema_closure_without_resolving_forward_refs(monkeypatch):
-    calls = []
+def test_preparation_derives_raw_schema_closure_without_resolving_forward_refs(tmp_path):
+    child_path = tmp_path / "batch_child.py"
+    parent_path = tmp_path / "batch_parent.py"
+    child_path.write_text(
+        "import dataclasses\n"
+        "@dataclasses.dataclass\n"
+        "class Child:\n"
+        "    value: int = 1\n"
+    )
+    parent_path.write_text(
+        "import dataclasses\n"
+        "from batch_child import Child\n"
+        "calls = []\n"
+        "@dataclasses.dataclass\n"
+        "class Parent:\n"
+        "    child: \x27Child\x27 = dataclasses.field(default_factory=Child)\n"
+        "    children: tuple[Child, ...] = ()\n"
+        "    effect: int = dataclasses.field(default_factory=lambda: calls.append(\x27factory\x27))\n"
+    )
+    _load_module("batch_child", child_path)
+    parent_mod = _load_module("batch_parent", parent_path)
+    try:
+        linecache.cache.pop(str(parent_path), None)
+        linecache.cache.pop(str(child_path), None)
+        SignatureAnalyzer.prepare_dataclass_declarations((parent_mod.Parent, parent_mod.Parent))
+        assert str(parent_path) in linecache.cache
+        assert str(child_path) in linecache.cache
+        assert parent_mod.calls == []
+        assert parent_mod.Parent.__annotations__["child"] == "Child"
+        assert parent_mod.Parent not in SignatureAnalyzer._dataclass_analysis_cache
+    finally:
+        sys.modules.pop("batch_parent", None)
+        sys.modules.pop("batch_child", None)
 
-    @dataclasses.dataclass
-    class Child:
-        value: int = 1
 
-    @dataclasses.dataclass
-    class Parent:
-        child: "Child" = dataclasses.field(default_factory=Child)
-        children: tuple[Child, ...] = ()
-        effect: int = dataclasses.field(default_factory=lambda: calls.append("factory"))
-
-    seen = []
-    monkeypatch.setattr(SignatureAnalyzer, "_extract_inline_field_docs", lambda declaration: seen.append(declaration))
-    SignatureAnalyzer.prepare_dataclass_declarations((Parent, Parent))
-    assert seen == [Parent, Child]
-    assert calls == []
-    assert Parent.__annotations__["child"] == "Child"
-    assert Parent not in SignatureAnalyzer._dataclass_analysis_cache
-
-
-def test_help_failure_does_not_discard_admitted_values_or_repeat_factories(monkeypatch):
-    from python_introspect import DocstringExtractor
-
+def test_help_failure_does_not_discard_admitted_values_or_repeat_factories():
     calls = []
 
     def default():
         calls.append("factory")
         return [3]
 
+    class _UnavailableDocDescriptor:
+        def __get__(self, instance, owner=None):
+            calls.append("help")
+            raise RuntimeError("presentation unavailable")
+
     @dataclasses.dataclass
     class Declaration:
         value: list = dataclasses.field(default_factory=default)
 
-    def help_failure(target):
-        calls.append("help")
-        raise RuntimeError("presentation unavailable")
-
-    monkeypatch.setattr(DocstringExtractor, "extract", help_failure)
+    Declaration.__doc__ = _UnavailableDocDescriptor()
     parameters = SignatureAnalyzer.analyze(Declaration)
     assert calls == ["factory"]
     assert parameters["value"].default_value == [3]
@@ -276,7 +288,7 @@ def test_help_failure_does_not_discard_admitted_values_or_repeat_factories(monke
     assert calls == ["factory", "help"]
 
 
-def test_retained_parameter_help_survives_analysis_cache_clear(monkeypatch):
+def test_retained_parameter_help_survives_analysis_cache_clear():
     from python_introspect import DocstringExtractor
 
     @dataclasses.dataclass
@@ -284,7 +296,7 @@ def test_retained_parameter_help_survives_analysis_cache_clear(monkeypatch):
         value: int = dataclasses.field(default=3, metadata={"description": "field help"})
 
     info = SignatureAnalyzer.analyze(Declaration)["value"]
-    monkeypatch.delitem(SignatureAnalyzer._dataclass_analysis_cache, Declaration)
+    SignatureAnalyzer._dataclass_analysis_cache.pop(Declaration, None)
     replacement = info._replace(name="renamed")
     assert replacement.description == "field help"
     assert info == replacement._replace(name="value")
