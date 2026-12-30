@@ -314,3 +314,58 @@ def test_recursive_type_alias_decodes_nested_values() -> None:
     result = dataclass_from_mapping(WireEnvelope, payload)
     assert result == WireEnvelope(1, payload["event"])
     validate_annotated_dataclass(result)
+
+
+def test_multi_source_projection_composes_ancestors_and_supports_source_field_override() -> None:
+    from python_introspect.dataclass_projection import construct_dataclass_projection
+
+    @dataclass(frozen=True, kw_only=True)
+    class LivenessSlice:
+        agreement: float | None = None
+        healthy: bool | None = None
+
+    @dataclass(frozen=True, kw_only=True)
+    class ProprioSlice:
+        acc: float | None = None
+        wall_acc: float | None = None
+
+    @dataclass(frozen=True, kw_only=True)
+    class EvalReceipt(LivenessSlice, ProprioSlice):
+        step: int
+        source: str = "default"
+
+    liveness = LivenessSlice(agreement=0.92, healthy=True)
+    proprio_old = ProprioSlice(acc=0.70, wall_acc=0.65)
+    proprio_new = ProprioSlice(acc=0.96, wall_acc=0.95)
+
+    receipt = construct_dataclass_projection(
+        EvalReceipt,
+        liveness,
+        proprio_old,
+        proprio_new,
+        step=1600,
+        source="stage0b_eval",
+    )
+    assert receipt == EvalReceipt(
+        step=1600,
+        source="stage0b_eval",
+        agreement=0.92,
+        healthy=True,
+        acc=0.96,
+        wall_acc=0.95,
+    )
+    assert project_dataclass(
+        EvalReceipt,
+        receipt,
+        ProprioSlice(acc=0.99, wall_acc=0.98),
+        source="updated",
+    ) == EvalReceipt(
+        step=1600,
+        source="updated",
+        agreement=0.92,
+        healthy=True,
+        acc=0.99,
+        wall_acc=0.98,
+    )
+    with pytest.raises(TypeError, match="dataclass source instance"):
+        construct_dataclass_projection(EvalReceipt, liveness, LivenessSlice, step=1)

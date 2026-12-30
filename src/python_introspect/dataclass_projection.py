@@ -99,34 +99,29 @@ def dataclass_from_mapping(
     return result
 
 
-@dataclass(frozen=True)
-class _ProjectionFields:
-    shared_names: tuple[str, ...]
-    target_names: frozenset[str]
-
-
 @cache
-def _projection_fields(
+def _shared_projection_names(
     target_names: tuple[str, ...], source_names: frozenset[str]
-) -> _ProjectionFields:
-    return _ProjectionFields(
-        tuple(name for name in target_names if name in source_names),
-        frozenset(target_names),
-    )
+) -> tuple[str, ...]:
+    return tuple(name for name in target_names if name in source_names)
 
 
 def construct_dataclass_projection(
     target_type: type[DataclassT],
     source: object,
+    /,
+    *extra_sources: object,
     **overrides: object,
 ) -> DataclassT:
-    """Copy shared init fields, leaving validation to the target constructor.
+    """Copy shared init fields from one or more sources, leaving validation to the target constructor.
 
     Use for already-typed objects when replacing a direct constructor call.
-    Defaults, factories and post-init hooks still belong to that constructor.
-    Only selected, non-overridden source fields are read; field values are never
-    traversed. The cached plan depends only on declared field names, never on
-    class equality, class hashing or field values.
+    Later positional sources override earlier sources, and explicit keyword
+    ``overrides`` take final precedence (including fields named ``source`` or
+    ``target_type``). Defaults, factories and post-init hooks still belong to
+    that constructor. Only selected, non-overridden source fields are read;
+    field values are never traversed. The cached plan depends only on declared
+    field names, never on class equality, class hashing or field values.
     """
 
     if not isinstance(target_type, type) or not is_dataclass(target_type):
@@ -134,25 +129,30 @@ def construct_dataclass_projection(
             "project_dataclass requires a dataclass target type; "
             f"got {target_type!r}."
         )
-    if not is_dataclass(source) or isinstance(source, type):
-        raise TypeError("project_dataclass requires a dataclass source instance.")
+    source_instances = []
+    for candidate in (source, *extra_sources):
+        if not is_dataclass(candidate) or isinstance(candidate, type):
+            raise TypeError("project_dataclass requires a dataclass source instance.")
+        source_instances.append((candidate, frozenset(declared_field.name for declared_field in fields(candidate))))
 
-    projection = _projection_fields(
-        tuple(declared_field.name for declared_field in fields(target_type) if declared_field.init),
-        frozenset(declared_field.name for declared_field in fields(source)),
+    target_init_names = tuple(
+        declared_field.name for declared_field in fields(target_type) if declared_field.init
     )
-    invalid_overrides = tuple(sorted(set(overrides) - projection.target_names))
+    target_declared_names = frozenset(
+        declared_field.name for declared_field in fields(target_type)
+    )
+    invalid_overrides = tuple(sorted(set(overrides) - target_declared_names))
     if invalid_overrides:
         raise ValueError(
             f"{target_type.__name__} received undeclared override(s): "
             f"{', '.join(invalid_overrides)}."
         )
 
-    constructor_values = {
-        name: object.__getattribute__(source, name)
-        for name in projection.shared_names
-        if name not in overrides
-    }
+    constructor_values: dict[str, object] = {}
+    for candidate_obj, candidate_names in source_instances:
+        for name in _shared_projection_names(target_init_names, candidate_names):
+            if name not in overrides:
+                constructor_values[name] = object.__getattribute__(candidate_obj, name)
     constructor_values.update(overrides)
     return target_type(**constructor_values)
 
@@ -160,11 +160,15 @@ def construct_dataclass_projection(
 def project_dataclass(
     target_type: type[DataclassT],
     source: object,
+    /,
+    *extra_sources: object,
     **overrides: object,
 ) -> DataclassT:
-    """Project shared declared fields and validate every annotated result field."""
+    """Project shared declared fields from one or more sources and validate every annotated result field."""
 
-    result = construct_dataclass_projection(target_type, source, **overrides)
+    result = construct_dataclass_projection(
+        target_type, source, *extra_sources, **overrides
+    )
     validate_annotated_dataclass(result)
     return result
 
