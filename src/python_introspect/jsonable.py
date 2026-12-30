@@ -21,6 +21,7 @@ the class instead of leaving the decoder to guess it from the fields present.
 from __future__ import annotations
 
 import inspect
+import sys
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence, Set
 from dataclasses import dataclass, fields, is_dataclass
@@ -32,7 +33,7 @@ from typing import Annotated, get_args, get_origin
 from metaclass_registry import AutoRegisterMeta
 
 from python_introspect.annotation_types import is_union_type, resolved_class_annotations, unwrap_type_alias
-from python_introspect.choices import AnnotationChoices
+from python_introspect.choices import AnnotationChoices, type_annotation_choices
 from python_introspect.signature_analyzer import signature_analysis_target
 
 from python_introspect._json_types import (
@@ -292,14 +293,15 @@ class MemberFamily(ABC):
             )
             return UnionMembers(members) if len(members) > 1 else None
         if isinstance(annotation, AutoRegisterMeta):
-            family = RegisteredMembers(annotation)
-            return family if inspect.isabstract(annotation) or len(family.members()) > 1 else None
-        if (
-            isinstance(annotation, type)
-            and is_dataclass(annotation)
-            and inspect.isabstract(annotation)
-        ):
-            return ConcreteSubclasses(annotation)
+            reg_family = RegisteredMembers(annotation)
+            return reg_family if inspect.isabstract(annotation) or len(reg_family.members()) > 1 else None
+        if isinstance(annotation, type) and inspect.isabstract(annotation):
+            if is_dataclass(annotation):
+                return ConcreteSubclasses(annotation)
+            family = ConcreteSubclasses(annotation)
+            concrete = family.members()
+            if concrete and all(is_dataclass(member) for member in concrete):
+                return family
         return None
 
     @property
@@ -374,6 +376,35 @@ class UnionMembers(MemberFamily):
         return tuple(members)
 
 
+
+def _live_replacement_subclass(candidate: object, current: type, root_base: type) -> bool:
+    if not inspect.isclass(candidate):
+        return False
+    return candidate is not current and issubclass(candidate, root_base)
+
+
+def _resolve_module_symbol(module_name: str, qualname: str) -> object:
+    target: object = sys.modules.get(module_name)
+    for attr in qualname.split("."):
+        target = getattr(target, attr, None)
+    return target
+
+
+def _matches_qualified_identity(left: type, right: type) -> bool:
+    return left is not right and (left.__module__, left.__qualname__) == (right.__module__, right.__qualname__)
+
+
+def _is_superseded_ghost_subclass(subclass: type, siblings: list[type], root_base: type) -> bool:
+    """Detect discarded pre-``_add_slots`` temporary classes left in ``__subclasses__()`` before GC."""
+    if ".<locals>." not in subclass.__qualname__:
+        live = _resolve_module_symbol(subclass.__module__, subclass.__qualname__)
+        if _live_replacement_subclass(live, subclass, root_base):
+            return True
+    if "__slots__" in subclass.__dict__:
+        return False
+    return any("__slots__" in other.__dict__ and _matches_qualified_identity(other, subclass) for other in siblings)
+
+
 @dataclass(frozen=True)
 class ConcreteSubclasses(MemberFamily):
     """The concrete subclasses of an abstract dataclass, as loaded when asked."""
@@ -387,10 +418,15 @@ class ConcreteSubclasses(MemberFamily):
     def members(self) -> tuple[type, ...]:
         found: dict[type, None] = {}
         pending = list(self.base.__subclasses__())
+        all_seen = list(pending)
         while pending:
             subclass = pending.pop(0)
-            pending.extend(subclass.__subclasses__())
-            if not inspect.isabstract(subclass):
+            children = subclass.__subclasses__()
+            pending.extend(children)
+            all_seen.extend(children)
+            if not inspect.isabstract(subclass) and not _is_superseded_ghost_subclass(
+                subclass, all_seen, self.base
+            ):
                 found[subclass] = None
         return tuple(found)
 
@@ -488,3 +524,8 @@ def _jsonable_path(value: Path) -> JsonValue:
 @to_jsonable.register(bool)
 def _jsonable_scalar(value) -> JsonValue:
     return value
+
+
+@type_annotation_choices.register(AutoRegisterMeta)
+def _registered_family_type_choices(target: AutoRegisterMeta) -> AnnotationChoices:
+    return RegisteredClassChoices(target)
