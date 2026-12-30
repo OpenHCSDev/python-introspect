@@ -449,3 +449,68 @@ def test_concrete_single_member_registered_class_is_not_a_member_family():
     assert MemberFamily.declared_by(Base) is not None
     assert MemberFamily.declared_by(Alpha) is None
     assert MemberFamily.declared_by(Beta) is None
+
+
+def test_member_family_declared_by_non_dataclass_abc_with_dataclass_subclasses() -> None:
+    from abc import ABC, abstractmethod
+    from python_introspect.jsonable import MemberFamily
+    from dataclasses import dataclass
+    from python_introspect import MemberFamily
+
+    class HydrationModel(ABC):
+        @abstractmethod
+        def score(self) -> float: ...
+
+    @dataclass(frozen=True)
+    class DryHydration(HydrationModel):
+        scale: float = 0.0
+        def score(self) -> float:
+            return self.scale
+
+    @dataclass(frozen=True)
+    class CoupledHydration(HydrationModel):
+        entropy_penalty: float = 0.35
+        cutoff_angstrom: float = 3.6
+        def score(self) -> float:
+            return self.entropy_penalty
+
+    family = MemberFamily.declared_by(HydrationModel)
+    assert family is not None
+    assert set(family.members()) == {DryHydration, CoupledHydration}
+
+    class NonDataclassABC(ABC):
+        @abstractmethod
+        def run(self) -> None: ...
+
+    class PlainChild(NonDataclassABC):
+        def run(self) -> None:
+            return None
+
+    assert MemberFamily.declared_by(NonDataclassABC) is None
+
+
+def test_concrete_subclasses_excludes_dataclass_slots_pre_gc_ghost() -> None:
+    from abc import ABC, abstractmethod
+    from python_introspect.jsonable import MemberFamily
+
+    class SlottedFamilyBase(ABC):
+        @abstractmethod
+        def tag(self) -> str: ...
+
+    @dataclass(frozen=True, slots=True)
+    class SlottedAlpha(SlottedFamilyBase):
+        x: int = 1
+
+        def tag(self) -> str:
+            return "a"
+
+    @dataclass(frozen=True, slots=True)
+    class SlottedBeta(SlottedFamilyBase):
+        y: float = 2.0
+
+        def tag(self) -> str:
+            return "b"
+
+    fam = MemberFamily.declared_by(SlottedFamilyBase)
+    assert fam is not None
+    assert fam.members() == (SlottedAlpha, SlottedBeta)

@@ -3087,6 +3087,35 @@ class DeclaredRecord(RecordMember):
     def decode_wire(cls, payload: object, *, require_all_fields: bool = False) -> Self:
         return _decode_wire_record(cls, payload, require_all_fields=require_all_fields)
 
+    def to_wire_dict(self) -> dict[str, JsonValue]:
+        """Encode this record nominally into a JSON-compatible dictionary."""
+        from .field_codec import FieldCodec
+
+        return FieldCodec.encode_record(self)
+
+    def to_json_bytes(self, *, allow_nan: bool = False) -> bytes:
+        """Encode this record nominally into compact UTF-8 JSON bytes."""
+        from .field_codec import FieldCodec
+
+        return FieldCodec.compact(FieldCodec.encode(self, type(self)), allow_nan=allow_nan).encode("utf-8")
+
+    @classmethod
+    def from_json_bytes(cls, raw: str | bytes) -> Self:
+        """Parse and decode ``raw`` JSON bytes/text nominally into ``cls``."""
+        from .field_codec import FieldCodec
+
+        return FieldCodec.decode(cls, FieldCodec.parse(raw))
+
+    def write_json(self, path: Path, *, allow_nan: bool = False) -> Path:
+        """Persist compact nominal JSON for this record to ``path``."""
+        path.write_bytes(self.to_json_bytes(allow_nan=allow_nan))
+        return path
+
+    @classmethod
+    def read_json(cls, path: Path) -> Self:
+        """Read and nominally decode ``cls`` from ``path``."""
+        return cls.from_json_bytes(path.read_bytes())
+
 
 class _SharedDecodingDispatch(MroDispatch):
     @classmethod

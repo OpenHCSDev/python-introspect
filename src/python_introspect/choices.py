@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from functools import singledispatch
 from typing import Annotated, get_args, get_origin
 
 from .annotation_types import is_union_type
@@ -52,6 +53,13 @@ class LabelledChoices(AnnotationChoices):
         return next(label for label, value in self.labelled_choices() if value == choice)
 
 
+@singledispatch
+def type_annotation_choices(target: object) -> AnnotationChoices | None:
+    """Resolve ``AnnotationChoices`` for ``type[T]`` annotations via single-dispatch registration."""
+    del target
+    return None
+
+
 def declared_annotation_choices(annotation: object) -> AnnotationChoices | None:
     """Return the choice set declared on an annotation.
 
@@ -79,4 +87,6 @@ def declared_annotation_choices(annotation: object) -> AnnotationChoices | None:
         return declared_annotation_choices(members[0])
     if origin is tuple and len(members) == 2 and members[1] is Ellipsis:
         return declared_annotation_choices(members[0])
+    if origin is type and len(members) == 1:
+        return type_annotation_choices(members[0])
     return None
