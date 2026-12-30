@@ -868,15 +868,18 @@ def test_omitted_wire_value_tristate_and_unified_json_value() -> None:
         DeclaredRecord,
         FieldCodec,
         InheritEmpty,
-        JsonObject as NominalJsonObject,
-        JsonValue as NominalJsonValue,
         LifecycleState,
         MalformedRecord,
-        OmittedWireValue,
         Pending,
         SharedJson,
         Successful,
         TitledChoice,
+    )
+    from python_introspect.nominal import (
+        JsonObject as NominalJsonObject,
+    )
+    from python_introspect.nominal import (
+        JsonValue as NominalJsonValue,
     )
 
     assert pi.JsonValue is NominalJsonValue
@@ -958,3 +961,19 @@ def test_omitted_wire_value_tristate_and_unified_json_value() -> None:
     captured = SharedJson.of([shared_leaf, shared_leaf], list[dict[str, NominalJsonValue]])
     assert captured.roots[0] == captured.roots[1]
     assert captured.decode(list[dict[str, NominalJsonValue]]) == [{"k": [1, 2]}, {"k": [1, 2]}]
+
+
+
+
+def test_v053_opaque_union_and_record_member_fits_wire() -> None:
+    union_type = Annotated[GrantToken, GrantTokenSpelling] | AbsentEndpoint
+    assert [FieldCodec.encode(AbsentEndpoint(), union_type)] == [None]
+    assert FieldCodec.decode(union_type, None) == AbsentEndpoint()
+    token = GrantToken("grant_abc123")
+    assert FieldCodec.encode(token, union_type) == "grant_abc123"
+    assert FieldCodec.decode(union_type, "grant_abc123") == token
+
+    outcome_union = ConfiguredJob | IntListEnvelope
+    expected_env = IntListEnvelope((1, 2, 3), tag="batch")
+    envelope_wire = FieldCodec.encode(expected_env)
+    assert FieldCodec.decode(outcome_union, envelope_wire) == expected_env

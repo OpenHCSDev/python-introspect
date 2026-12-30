@@ -53,13 +53,17 @@ from uuid import uuid4
 from weakref import WeakKeyDictionary, WeakSet
 
 from annotated_types import BaseMetadata, Ge, Gt, Interval, Le, Len, Lt, MaxLen, MinLen
-from metaclass_registry.declared_family import DeclaredFamily, FamilyMeta, UntaggedRecords
-from metaclass_registry.mro_dispatch import MroDispatch, handles
+from metaclass_registry.declared_family import (
+    DeclaredFamily,
+    FamilyMember,
+    FamilyMeta,
+    UntaggedRecords,
+)
+from metaclass_registry.mro_dispatch import MroDispatch, ProjectedMroMeta, handles
 from typing_extensions import Format as _AnnotationFormat
 from typing_extensions import (
     Never,
     Self,
-    TypeAliasType,
     TypeForm,
     TypeIs,
     get_original_bases,
@@ -68,8 +72,6 @@ from typing_extensions import (
 from typing_extensions import get_annotations as _get_annotations
 
 from python_introspect.annotation_types import (
-    is_union_type,
-    resolved_class_annotations,
     unwrap_type_alias,
 )
 from python_introspect.choices import AnnotationChoices
@@ -243,14 +245,12 @@ class _RealWireShape(MroDispatch):
     @handles(int)
     @staticmethod
     def from_int(value: int) -> bool:
-        del value
-        return True
+        return value.__class__ is int
 
     @handles(float)
     @staticmethod
     def from_float(value: float) -> bool:
-        del value
-        return True
+        return value.__class__ is float
 
     @handles(object)
     @staticmethod
@@ -299,6 +299,36 @@ def _pydantic_base_models() -> tuple[type, ...]:
     from pydantic import BaseModel
 
     return _nominal_candidates(_is_type, BaseModel)
+
+
+def _register_pydantic_json_value(
+    by_annotation: dict[object, type[ValueDecoder[object]]],
+) -> None:
+    if not NullPresence.holds_value(sys.modules.get("pydantic")):
+        return
+    from pydantic import JsonValue as PydanticJsonValue
+
+    by_annotation.setdefault(PydanticJsonValue, _UndeclaredDecoder)
+
+
+def _is_json_value_alias(candidate: object) -> bool:
+    if candidate is JsonValue:
+        return True
+    if not NullPresence.holds_value(sys.modules.get("pydantic")):
+        return False
+    from pydantic import JsonValue as PydanticJsonValue
+
+    return candidate is PydanticJsonValue
+
+
+def _unbox_numpy_value(value: object) -> object:
+    if not NullPresence.holds_value(sys.modules.get("numpy")):
+        return value
+    import numpy as np
+
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
 
 
 @dataclass
@@ -594,7 +624,7 @@ class UnknownField:
         return f"{name} belongs under {parents}; fix: move {name} to {paths}"
 
 
-class RecordProblems(MalformedRecord, Sealed):
+class RecordProblems(MalformedRecord):
     """Sibling failures keep paths and unknown-field identities until their outer declaration."""
 
     def __init__(self, problems: Mapping[str, str], unknown: tuple[UnknownField, ...] = ()) -> None:
@@ -1468,14 +1498,34 @@ class InlineFieldPlan(DeclaredFieldPlan):
     ) -> tuple[UnknownField, ...]:
         return refused.nested_unknown(owner, ())
 
-    @cached_property
-    def inlined(self) -> type:
-        declared, representation = FieldCodec.representation(self.annotation)
+    @classmethod
+    def _inlined_type_for(cls, annotation: object) -> type:
+        declared, representation = FieldCodec.representation(annotation)
         if representation.inlined_wire_type():
             return representation.wire_record()
         if not _is_type(declared):
             raise TypeError(f"Expected an inlined record class, got {declared!r}")
         return declared
+
+    @classmethod
+    def _claims_inlined_type(cls, inlined: type) -> bool:
+        del inlined
+        return True
+
+    @classmethod
+    def claims(cls, declared: Field[object], annotation: object) -> bool:
+        del declared
+        _, representation = FieldCodec.representation(annotation)
+        if not (
+            any(directive.read(annotation, False) for directive in cls.directives)
+            or InlineFieldPlan in representation.field_plan.__mro__
+        ):
+            return False
+        return cls._claims_inlined_type(cls._inlined_type_for(annotation))
+
+    @cached_property
+    def inlined(self) -> type:
+        return self._inlined_type_for(self.annotation)
 
     @cached_property
     def record(self) -> _RecordPlan:
@@ -1516,11 +1566,8 @@ class InlineFieldPlan(DeclaredFieldPlan):
 
 class InlineRecordPlan(InlineFieldPlan):
     @classmethod
-    def claims(cls, declared: Field[object], annotation: object) -> bool:
-        if not super().claims(declared, annotation):
-            return False
-        value_type = FieldCodec.representation(annotation)[0]
-        return not _is_family_class(value_type)
+    def _claims_inlined_type(cls, inlined: type) -> bool:
+        return not _is_family_class(inlined)
 
     def contribute(self, fields: list[FieldPlan]) -> tuple[str, ...]:
         fields.extend(self.record.fields)
@@ -1534,11 +1581,8 @@ class InlineRecordPlan(InlineFieldPlan):
 class InlineFamilyPlan(InlineFieldPlan):
 
     @classmethod
-    def claims(cls, declared: Field[object], annotation: object) -> bool:
-        if not super().claims(declared, annotation):
-            return False
-        value_type = FieldCodec.representation(annotation)[0]
-        return _is_family_class(value_type)
+    def _claims_inlined_type(cls, inlined: type) -> bool:
+        return _is_family_class(inlined)
 
     @cached_property
     def family(self) -> type[DeclaredFamily]:
@@ -1587,16 +1631,12 @@ class ExternalNullMember:
         return False
 
 
-class ExternalNull(ExternalField, MroDispatch):
+class ExternalNull(ExternalField, MroDispatch, FamilyMember):
     """A family's declared null member owns nullable external ingress."""
 
     @classmethod
     def _is_non_null_external_member(cls) -> bool:
         return True
-
-    @classmethod
-    @abstractmethod
-    def members_with(cls, capability: type) -> tuple[type[Self], ...]: ...
 
     @classmethod
     def decode_external(cls, value: object, record: Mapping[str, object]) -> object:
@@ -1605,8 +1645,14 @@ class ExternalNull(ExternalField, MroDispatch):
 
     @handles(type(None))
     @classmethod
-    def decode_null(cls, value: object, record: Mapping[str, object]) -> object:
+    def decode_null(
+        cls,
+        value: object,
+        record: Mapping[str, object],
+    ) -> object:
         del value, record
+        if not _is_family_class(cls):
+            raise TypeError(f"{cls.__qualname__} is not a DeclaredFamily")
         (member,) = cls.members_with(ExternalNullMember)
         return member()
 
@@ -1636,17 +1682,12 @@ class DefaultExternalName:
     """The family member selected when an external name is absent or unrecognized."""
 
 
-class DefaultedName(ABC):
-    """Precedes a family's base so an absent or unrecognized name selects DefaultExternalName."""
-
-    @classmethod
-    @abstractmethod
-    def member_or_default(cls, name: object, default_capability: type) -> type[Self]: ...
+class DefaultedName(FamilyMember):
+    """Precedes a family's base: an absent or unrecognized name selects DefaultExternalName."""
 
     @classmethod
     def recorded_member(cls, name: object) -> type[Self]:
         return cls.member_or_default(name, DefaultExternalName)
-
 
 class ExternalName(ExternalField, DefaultedName, DeclaredFamily):
 
@@ -1750,8 +1791,10 @@ class SharedValueDecoding:
     captured: dict[tuple[type, int], tuple[object, FrozenRecordMember]] = field(
         default_factory=dict
     )
-    closed: bool = False
-    current: ClassVar[ContextVar[SharedValueDecoding]]
+    closed: bool = field(default=False, init=False)
+    current: ClassVar[ContextVar[SharedValueDecoding | None]] = ContextVar(
+        "shared_record_read", default=None
+    )
 
     def decode(self, declaration: type[FrozenRecordMember], data: object) -> object:
         if self.closed:
@@ -1764,11 +1807,6 @@ class SharedValueDecoding:
     def close(self) -> None:
         self.closed = True
         self.captured.clear()
-
-
-SharedValueDecoding.current = ContextVar(
-    "shared_record_read", default=SharedValueDecoding(closed=True)
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1882,7 +1920,12 @@ class ValueDecoder(JsonSchemaOwner, Generic[_ValT_co]):
                     by_annotation[annotation] = sub
         for base_model in _pydantic_base_models():
             by_origin.setdefault(base_model, _PydanticDecoder)
+        _register_pydantic_json_value(by_annotation)
         return by_origin, by_annotation
+
+    @classmethod
+    def registered_annotations(cls) -> Mapping[object, type[ValueDecoder[object]]]:
+        return cls._decoder_tables(len(_pydantic_base_models()))[1]
 
     @classmethod
     def _forget_registered(cls) -> None:
@@ -2265,6 +2308,10 @@ class FieldRepresentation(MroDispatch, ABC, JsonSchemaOwner, Generic[_RepT_co]):
         return owner.with_representation(annotation, target, get_args(target), cls)
 
     @classmethod
+    def filter_schema_constraints(cls, constraints: tuple[object, ...]) -> tuple[object, ...]:
+        return _RepresentedConstraintFilter.keep(constraints)
+
+    @classmethod
     def schema_for(cls, annotation: object) -> dict[str, JsonValue]:
         schema = cls.schema()
         if type(None) in get_args(annotation):
@@ -2354,6 +2401,10 @@ class FieldRepresentation(MroDispatch, ABC, JsonSchemaOwner, Generic[_RepT_co]):
 
 class StructuralRepresentation(FieldRepresentation[object]):
     """The value has no representation codec, so FieldCodec handles its structure."""
+
+    @classmethod
+    def filter_schema_constraints(cls, constraints: tuple[object, ...]) -> tuple[object, ...]:
+        return constraints
 
     @classmethod
     def for_value(cls, value: object) -> type[FieldRepresentation[object]]:
@@ -3037,6 +3088,36 @@ class DeclaredRecord(RecordMember):
         return _decode_wire_record(cls, payload, require_all_fields=require_all_fields)
 
 
+class _SharedDecodingDispatch(MroDispatch):
+    @classmethod
+    def read(
+        cls,
+        reading: SharedValueDecoding | None,
+        declaration: type[FrozenRecordMember],
+        data: object,
+    ) -> object:
+        return cls.handler_for(reading.__class__)(reading, declaration, data)
+
+    @handles(type(None))
+    @staticmethod
+    def unshared(
+        reading: None,
+        declaration: type[FrozenRecordMember],
+        data: object,
+    ) -> object:
+        del reading
+        return declaration.from_wire(data)
+
+    @handles(SharedValueDecoding)
+    @staticmethod
+    def shared(
+        reading: SharedValueDecoding,
+        declaration: type[FrozenRecordMember],
+        data: object,
+    ) -> object:
+        return reading.decode(declaration, data)
+
+
 class FrozenRecordMember(RecordMember):
     """A record declaring immutable wire fields can share those values between copies.
 
@@ -3046,7 +3127,14 @@ class FrozenRecordMember(RecordMember):
 
     def __deepcopy__(self, memo: dict[int, object]) -> Self:
         """Mutable and frozen reads share the native copy protocol; only this leaf differs."""
-        return copy(self)
+        dup = copy(self)
+        if is_dataclass(self) and "__setattr__" not in vars(self.__class__):
+            memo[id(self)] = dup
+            for member_field in fields(self):
+                dup.__dict__[member_field.name] = deepcopy(
+                    self.__dict__[member_field.name], memo
+                )
+        return dup
 
     def detached(self) -> Self:
         return deepcopy(self)
@@ -3055,7 +3143,7 @@ class FrozenRecordMember(RecordMember):
     @classmethod
     def decode_value(cls, data: object, structural: ValueDecoder[object]) -> object:
         del structural
-        return SharedValueDecoding.current.get().decode(cls, data)
+        return _SharedDecodingDispatch.read(SharedValueDecoding.current.get(), cls, data)
 
 
 class TaggedRecordMember(RecordMember):
@@ -3911,15 +3999,39 @@ class FieldCodec(MroDispatch, Sealed):
 
     @overload
     @classmethod
-    def decode_bound(cls, target: TypeForm[T], data: object, context: Mapping[str, object]) -> T: ...
+    def decode_bound(
+        cls,
+        target: TypeForm[T],
+        data: object,
+        _context: Mapping[str, object] | None = None,
+        /,
+        **context: object,
+    ) -> T: ...
 
     @overload
     @classmethod
-    def decode_bound(cls, target: object, data: object, context: Mapping[str, object]) -> object: ...
+    def decode_bound(
+        cls,
+        target: object,
+        data: object,
+        _context: Mapping[str, object] | None = None,
+        /,
+        **context: object,
+    ) -> object: ...
 
     @classmethod
-    def decode_bound(cls, target: object, data: object, context: Mapping[str, object]) -> object:
-        return compile_decoder(target).decode_bound(data, context)
+    def decode_bound(
+        cls,
+        target: object,
+        data: object,
+        _context: Mapping[str, object] | None = None,
+        /,
+        **context: object,
+    ) -> object:
+        merged: dict[str, object] = dict(_context or ())
+        if context:
+            merged.update(context)
+        return compile_decoder(target).decode_bound(data, merged)
 
     @classmethod
     def decode_record(
@@ -4105,36 +4217,64 @@ class FieldCodec(MroDispatch, Sealed):
         return _cached_projections(declaration, view)
 
 
+class _IntrinsicRepresentation(MroDispatch):
+    @classmethod
+    def resolve(cls, target: object) -> type[FieldRepresentation[object]]:
+        for candidate in _nominal_candidates(_is_type, target):
+            rep: type[FieldRepresentation[object]] = cls.handler_for(candidate)(candidate)
+            return rep
+        return StructuralRepresentation
+
+    @handles(NominalText)
+    @staticmethod
+    def from_text(target: type[NominalText]) -> type[FieldRepresentation[object]]:
+        return target.representation()
+
+    @handles(WireValue)
+    @staticmethod
+    def from_wire_value(target: type[WireValue]) -> type[FieldRepresentation[object]]:
+        return target.representation()
+
+    @handles(object)
+    @staticmethod
+    def default(target: type) -> type[FieldRepresentation[object]]:
+        del target
+        return StructuralRepresentation
+
+
 @cache
 def _resolve_representation(
     annotation: object,
 ) -> tuple[object, type[FieldRepresentation[object]]]:
-    unwrapped = (
-        annotation
-        if annotation is JsonValue
-        else unwrap_type_alias(annotation)
-    )
     metadata: Iterable[object]
-    if get_origin(unwrapped) is Annotated:
-        target, *metadata = get_args(unwrapped)
+    if get_origin(annotation) is Annotated:
+        raw_target, *metadata = get_args(annotation)
     else:
-        target, metadata = unwrapped, ()
+        raw_target, metadata = annotation, ()
     representations = [
         item for item in metadata if _is_subclass_candidate(item, FieldRepresentation)
     ]
     if len(representations) > 1:
         raise TypeError("A field must have one representation")
-    if target is JsonValue:
-        if representations:
-            return object, representations[0]
-        return object, _JsonValueRepresentation
+    if _is_json_value_alias(raw_target):
+        return object, representations[0] if representations else _JsonValueRepresentation
+    target = unwrap_type_alias(raw_target)
+    if get_origin(target) is Annotated:
+        inner_target, *inner_meta = get_args(target)
+        inner_reps = [
+            item for item in inner_meta if _is_subclass_candidate(item, FieldRepresentation)
+        ]
+        representations = [*representations, *inner_reps]
+        if len(representations) > 1:
+            raise TypeError("A field must have one representation")
+        target = inner_target
+    if _is_json_value_alias(target):
+        return object, representations[0] if representations else _JsonValueRepresentation
     if representations:
         return target, representations[0]
     if target is object:
         return object, _JsonValueRepresentation
-    if _is_subclass_candidate(target, (NominalText, WireValue)):
-        return target, target.representation()
-    return target, StructuralRepresentation
+    return target, _IntrinsicRepresentation.resolve(target)
 
 
 class _StructureProjector(MroDispatch):
@@ -4446,10 +4586,18 @@ class _ScalarDecoder(ValueDecoder[_ValT_co], Generic[_ValT_co, Target]):
         raise TypeError(f"Unsupported JSON value: {type(value).__name__}")
 
 
+@dataclass(frozen=True, slots=True)
 class _OpaqueDecoder(_ScalarDecoder[T, Target]):
     """A represented value with no structure of its own: its representation is its content."""
 
-    __slots__ = ()
+    bound: type = object
+
+    def accepts_value(self, value: object) -> bool:
+        if _is_type(self.target):
+            return isinstance(value, self.target)
+        return any(
+            self.bound in candidate.__mro__ for candidate in _nominal_candidates(_is_type, value)
+        )
 
     def represented_comparison(self, represented: ValueDecoder[object], value: object) -> object:
         return represented.encode(value)
@@ -4488,9 +4636,10 @@ class _ExactScalarDecoder(_ScalarDecoder[T, type[T]], JsonScalar):
         return self.accepts(value)
 
     def encode(self, value: object) -> T:
-        if not self.accepts(value):
+        unboxed = _unbox_numpy_value(value)
+        if not self.accepts(unboxed):
             raise TypeError(f"Expected {self.target}, received {value.__class__.__name__}")
-        return value
+        return unboxed
 
     def decode_array(
         self,
@@ -4535,8 +4684,9 @@ class _BytesDecoder(_ScalarDecoder[bytes, type[bytes]], JsonString):
             raise TypeError(f"Expected bytes, received {value.__class__.__name__}")
         return b64encode(raw).decode("ascii")
 
-    def value_schema(self) -> dict[str, JsonValue]:
-        return {**super().value_schema(), "contentEncoding": "base64"}
+    @classmethod
+    def schema(cls) -> dict[str, JsonValue]:
+        return {**super().schema(), "contentEncoding": "base64"}
 
 
 class _PathDecoder(PathText, _TextEditorDecoder[Path]):
@@ -4567,7 +4717,14 @@ class _TextDecoder(_ExactScalarDecoder[str], _TextEditorDecoder[str]):
         return str(super().encode(value))
 
 
-class _FlagDecoder(_ExactScalarDecoder[bool]):
+class _UnboxedPrimitiveDecoder(_ExactScalarDecoder[T]):
+    __slots__ = ()
+
+    def accept_python(self, value: object) -> object:
+        return _unbox_numpy_value(value)
+
+
+class _FlagDecoder(_UnboxedPrimitiveDecoder[bool]):
     __slots__ = ()
     annotations = (bool,)
     json_type = "boolean"
@@ -4576,7 +4733,7 @@ class _FlagDecoder(_ExactScalarDecoder[bool]):
         return {"action": "store_true"}
 
 
-class _NumberDecoder(_ExactScalarDecoder[_NumberT]):
+class _NumberDecoder(_UnboxedPrimitiveDecoder[_NumberT]):
     __slots__ = ()
 
     def argument_options(self, argument: Argument) -> dict[str, object]:
@@ -4600,7 +4757,8 @@ class _RealDecoder(_NumberDecoder[float]):
         return _RealWireShape.matches(data)
 
     def accept_python(self, value: object) -> object:
-        return float(value) if value.__class__ is int else value
+        unboxed = _unbox_numpy_value(value)
+        return float(unboxed) if unboxed.__class__ is int else unboxed
 
     def accepts(self, data: object) -> TypeGuard[float]:
         return self.fits_wire(data) and math.isfinite(data)
@@ -4726,9 +4884,10 @@ class _JsonValueRepresentation(FieldRepresentation[JsonValue]):
 class _UndeclaredWireEncoder(MroDispatch):
     @classmethod
     def encode_value(cls, value: object) -> object:
-        if _is_unboxed_json_scalar(value):
-            return value
-        return cls.handler_for(value.__class__)(value)
+        unboxed = _unbox_numpy_value(value)
+        if _is_unboxed_json_scalar(unboxed):
+            return unboxed
+        return cls.handler_for(unboxed.__class__)(unboxed)
 
     @handles(float)
     @staticmethod
@@ -4807,7 +4966,7 @@ class _UndeclaredWireComparer(MroDispatch):
 class _UndeclaredDecoder(_JsonValueRepresentation, ValueDecoder[JsonValue]):
     """Only an undeclared value needs runtime representation selection."""
 
-    annotations = (object, None)
+    annotations = (object, None, JsonValue)
 
     def accepts_value(self, value: object) -> bool:
         return True
@@ -4845,7 +5004,7 @@ def _declared_member(
 class _FamilyNameDecoder(
     _StringConstructorDecoder[type[DeclaredFamily]],
     _ChoiceDecoder[type[DeclaredFamily]],
-    _ScalarDecoder[type[DeclaredFamily], object],
+    _OpaqueDecoder[type[DeclaredFamily], object],
 ):
     origins = (type,)
     bound: type[DeclaredFamily] = DeclaredFamily
@@ -4886,20 +5045,18 @@ class _FamilyNameDecoder(
         target: object,
         args: tuple[object, ...],
         representation: type[FieldRepresentation[object]],
-    ) -> ValueDecoder[type[DeclaredFamily]]:
+    ) -> ValueDecoder[object]:
         del representation
         for bound in _declared_family_class_args(args):
             return cls(target, bound)
+        first_arg = args[0] if args else _UNDECLARED
+        for cls_bound in _nominal_candidates(_is_type, first_arg):
+            return _OpaqueDecoder(target, bound=cls_bound)
         raise UnsupportedFieldType(f"Unsupported JSON type: {target}")
 
     def external_decoders(self, data: object) -> Iterable[ExternalDecoder]:
         del data
         return FieldCodec.external_decoders(self.bound)
-
-    def accepts_value(self, value: object) -> bool:
-        return any(
-            self.bound in candidate.__mro__ for candidate in _nominal_candidates(_is_type, value)
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -5056,6 +5213,14 @@ class UnionDecoder(_SharedValueEncoder[_ValT_co], _ContextDecoder[_ValT_co]):
         for alternative in self.alternatives:
             alternative.compile_comparison(compiled)
 
+    def shape_refusal(self, data: object) -> MalformedRecord:
+        refusals = tuple(alternative.shape_refusal(data) for alternative in self.alternatives)
+        refusal = MalformedRecord(
+            f"Value does not match {self.target}: " + "; ".join(map(str, refusals))
+        )
+        refusal.__cause__ = refusals[0]
+        return refusal
+
     def decode_candidates(
         self,
         data: object,
@@ -5063,16 +5228,23 @@ class UnionDecoder(_SharedValueEncoder[_ValT_co], _ContextDecoder[_ValT_co]):
         *,
         fits: Callable[[ValueDecoder[_ValT_co]], bool],
     ) -> _ValT_co:
-        candidates = [alt for alt in self.alternatives if fits(alt)]
+        candidates = tuple(alt for alt in self.alternatives if fits(alt))
+        if not candidates:
+            raise self.shape_refusal(data)
         errors: list[MalformedRecord] = []
-        for alternative in candidates or self.alternatives:
-            try:
-                return attempt(alternative)
-            except MalformedRecord as error:
-                errors.append(error)
-        if errors:
-            raise reduce(lambda left, right: left.kept_over(right), errors)
-        raise MalformedRecord(f"Value does not match {self.target}")
+        try:
+            for alternative in candidates:
+                try:
+                    return attempt(alternative)
+                except MalformedRecord as error:
+                    errors[:] = [errors[0].kept_over(error) if errors else error]
+            chosen = errors[0]
+            raise MalformedRecord(
+                f"Value does not match {self.target}: {chosen}"
+            ) from chosen
+        finally:
+            errors.clear()
+            chosen = MalformedRecord()
 
     @boundary_decoder
     def decode(self, data: object) -> _ValT_co:
@@ -5440,7 +5612,7 @@ class _ObjectWireDecoder(ValueDecoder[_ValT_co]):
 
     __slots__ = ()
 
-    def fits_wire(self, data: object) -> TypeIs[dict[str, object]]:
+    def fits_wire(self, data: object) -> TypeGuard[dict[str, object]]:
         return _is_dict(data)
 
 
@@ -5678,6 +5850,12 @@ class _RecordDecoder(
     def plan(self) -> _RecordPlan:
         return FieldCodec._record_plan(self.target)
 
+    def fits_wire(self, data: object) -> TypeGuard[dict[str, object]]:
+        if not _is_dict(data):
+            return False
+        plan = self.plan
+        return plan.required_wire_keys <= data.keys() <= plan.accepted_keys
+
     @cached_property
     def compared_fields(self) -> tuple[FieldPlan, ...]:
         """The compiled decoder owns the compared-only view's lifetime. Class metadata
@@ -5776,7 +5954,7 @@ class _RecordDecoder(
         context: Mapping[str, object],
         field_types: Mapping[str, type[object]],
     ) -> _ValT_co:
-        if not self.fits_wire(data_in):
+        if not _is_dict(data_in):
             raise MalformedRecord("Expected a record object; fix: supply a JSON object.")
         data = data_in
         plan = self.plan
@@ -5929,11 +6107,13 @@ _CONSTRAINT_SCHEMA = _ConstraintSchema()
 
 @cache
 def _extract_value_constraints(annotation: object) -> tuple[object, ...]:
-    unwrapped = unwrap_type_alias(annotation)
+    if _is_json_value_alias(annotation):
+        return ()
+    unwrapped = annotation if get_origin(annotation) is Annotated else unwrap_type_alias(annotation)
     if get_origin(unwrapped) is not Annotated:
         return ()
     inner, *metadata = get_args(unwrapped)
-    found: list[object] = list(_extract_value_constraints(inner))
+    found: list[object] = [] if _is_json_value_alias(inner) else list(_extract_value_constraints(inner))
     for item in metadata:
         _CONSTRAINT_EXTRACTOR.dispatch_sync(item, found)
     return tuple(found)
@@ -5951,9 +6131,27 @@ def _apply_constraint_schemas(
     return patched
 
 
+class _RepresentedConstraintFilter(MroDispatch):
+    @classmethod
+    def keep(cls, constraints: tuple[object, ...]) -> tuple[object, ...]:
+        return tuple(item for item in constraints if cls.handler_for(item.__class__)(item))
+
+    @handles(AnnotationChoices)
+    @staticmethod
+    def drop_choices(item: AnnotationChoices) -> bool:
+        del item
+        return False
+
+    @handles(object)
+    @staticmethod
+    def keep_constraint(item: object) -> bool:
+        del item
+        return True
+
+
 def _build_value_schema(annotation: object) -> dict[str, JsonValue]:
-    constraints = _extract_value_constraints(annotation)
     declared, representation = FieldCodec.representation(annotation)
+    constraints = representation.filter_schema_constraints(_extract_value_constraints(annotation))
     return SchemaDefinitions.value(
         (declared, representation, constraints),
         lambda: _apply_constraint_schemas(representation.schema_for(declared), constraints),
@@ -6019,7 +6217,52 @@ class _PydanticDecoder(ValueDecoder[object]):
         return value.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
-class ReportedError(Exception):
+class _PythonInitCheck(MroDispatch):
+    @classmethod
+    def has_python_init(cls, target: type) -> bool:
+        init_slot: object = target.__init__
+        return bool(cls.handler_for(init_slot.__class__)(init_slot))
+
+    @handles(types.FunctionType)
+    @staticmethod
+    def from_function(fn: types.FunctionType) -> bool:
+        del fn
+        return True
+
+    @handles(object)
+    @staticmethod
+    def from_builtin(fn: object) -> bool:
+        del fn
+        return False
+
+
+class _ExceptionTypeDispatch(MroDispatch):
+    @classmethod
+    def as_exception_class(cls, candidate: type) -> tuple[type[Exception], ...]:
+        return cls.handler_for(candidate)(candidate)
+
+    @handles(Exception)
+    @staticmethod
+    def is_exc(candidate: type[Exception]) -> tuple[type[Exception], ...]:
+        return (candidate,)
+
+    @handles(object)
+    @staticmethod
+    def not_exc(candidate: type) -> tuple[type[Exception], ...]:
+        del candidate
+        return ()
+
+    @classmethod
+    def stateless_bases(cls, candidate: type) -> Iterator[type[Exception]]:
+        for exc_cls in cls.as_exception_class(candidate):
+            if DeclaredError in exc_cls.__mro__ or _PythonInitCheck.has_python_init(exc_cls):
+                for base in exc_cls.__bases__:
+                    yield from cls.stateless_bases(base)
+            else:
+                yield exc_cls
+
+
+class ReportedError(Exception, metaclass=ProjectedMroMeta):
     reports: ClassVar[type[BaseException]] = Exception
 
     @classmethod
@@ -6039,25 +6282,39 @@ class ReportedError(Exception):
     @classmethod
     def reporting_for(cls, target: type[BaseException]) -> type[ReportedError]:
         table = cls._reporting_table()
-        for ancestor in target.__mro__:
-            if ancestor in table:
-                return table[ancestor]
-        raise MalformedRecord(f"No reported error is declared for {target.__name__}")
+        if target not in table:
+            raise MalformedRecord(f"No reported error is declared for {target.__name__}")
+        return table[target]
 
     @classmethod
     def report(cls, kind: str, message: str, target: type[BaseException]) -> ReportedError:
         reported = cls.reporting_for(target)
-        table = cls._reporting_table()
         module, _, name = kind.rpartition(".")
         candidate = vars(sys.modules[module]).get(name) if module in sys.modules else _UNDECLARED
         for loaded_cls in _nominal_candidates(_is_type, candidate):
-            standing = next(
-                (table[base] for base in loaded_cls.__mro__ if base in table),
-                reported,
-            )
-            if issubclass(standing, target):
-                reported = standing
+            for exc_cls in _ExceptionTypeDispatch.as_exception_class(loaded_cls):
+                standing = cls.standing_for(exc_cls)
+                if target in standing.__mro__:
+                    reported = standing
         return reported(kind, message)
+
+    @classmethod
+    def standing_for(cls, named: type[Exception]) -> type[ReportedError]:
+        """The reported error that is also a ``named``: the one declared beside it, or projected."""
+        table = cls._reporting_table()
+        if named in table:
+            return table[named]
+        projected = ReportedError.project_mro(
+            cls.stateless(named),
+            name_suffix=named.__name__,
+        )
+        if _is_reported_error_subclass(projected):
+            return projected
+        return ReportedError
+
+    @classmethod
+    def stateless(cls, named: type) -> Iterator[type[Exception]]:
+        yield from _ExceptionTypeDispatch.stateless_bases(named)
 
     def __init__(self, kind: str, message: str) -> None:
         Exception.__init__(self, kind, message)
@@ -6076,6 +6333,12 @@ class ReportedError(Exception):
 
     def __str__(self) -> str:
         return f"{self.kind}: {self.message}"
+
+
+
+
+def _is_reported_error_subclass(candidate: type) -> TypeIs[type[ReportedError]]:
+    return ReportedError in candidate.__mro__
 
 
 class ReportedValueError(ReportedError, ValueError):
