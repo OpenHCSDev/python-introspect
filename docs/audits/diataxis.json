@@ -29,7 +29,7 @@
       {
         "path": "src/python_introspect/signature_analyzer.py",
         "role": "SignatureAnalyzer and ParameterInfo implementation.",
-        "sha256": "22d4c6e6a7f2c367cac5894e369a40946ec431462ea30665c5c7068243e9dcf2"
+        "sha256": "d3cb6e52098ff391ad9f4cda1d04d0cd17cf1a5c8949f698ff482db0888f74ba"
       }
     ],
     "diataxis": "tutorial",
