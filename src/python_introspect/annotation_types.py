@@ -21,7 +21,7 @@ from typing import (
 from typing_extensions import TypeAliasType
 
 
-_RESOLVED_BY_CLASS: WeakKeyDictionary[type, Mapping[str, Hashable]] = WeakKeyDictionary()
+_RESOLVED_BY_CLASS: WeakKeyDictionary[type, Mapping[str, type | Hashable]] = WeakKeyDictionary()
 if sys.version_info >= (3, 12):
     _TypeAliasWrapper = TypeAliasType | typing.TypeAliasType
 else:
@@ -36,7 +36,7 @@ def unwrap_type_alias(annotation: object) -> object:
     return annotation
 
 
-def resolved_class_annotations(owner: type) -> Mapping[str, Hashable]:
+def resolved_class_annotations(owner: type) -> Mapping[str, type | Hashable]:
     """Resolve nested type strings in the class that declared each field.
 
     Python 3.10 leaves strings inside PEP 585 aliases unresolved. Complete
@@ -57,7 +57,7 @@ def resolved_class_annotations(owner: type) -> Mapping[str, Hashable]:
     return resolved
 
 
-def _resolve_class_annotations(owner: type) -> dict[str, Hashable]:
+def _resolve_class_annotations(owner: type) -> dict[str, type | Hashable]:
     annotations = get_type_hints(
         owner, localns={owner.__name__: owner}, include_extras=True
     )

@@ -121,7 +121,7 @@ def _resolve_type(t: type) -> type:
     return t  # No resolver handled it, return as-is
 
 
-def _parameter_annotation_help(annotation: Hashable) -> tuple[Hashable, Optional[str]]:
+def _parameter_annotation_help(annotation: type | Hashable) -> tuple[type | Hashable, Optional[str]]:
     """Return the base annotation and optional user help from Annotated metadata."""
     if get_origin(annotation) is not Annotated:
         return annotation, None
@@ -156,14 +156,14 @@ class ParameterInfo:
     """
 
     name: str
-    param_type: Hashable
+    param_type: type | Hashable
     default_value: object
     is_required: bool
     _description: Optional[str]
     _description_owner: Optional[type]
 
     def __init__(
-        self, name: str, param_type: Hashable, default_value: object, is_required: bool,
+        self, name: str, param_type: type | Hashable, default_value: object, is_required: bool,
         description: Optional[str] = None, *, description_owner: Optional[type] = None,
     ):
         object.__setattr__(self, "name", name)
@@ -195,7 +195,7 @@ class ParameterInfo:
         self,
         *,
         name: object = dataclasses.MISSING,
-        param_type: Hashable = dataclasses.MISSING,
+        param_type: type | Hashable = dataclasses.MISSING,
         default_value: object = dataclasses.MISSING,
         is_required: object = dataclasses.MISSING,
         description: object = dataclasses.MISSING,
