@@ -155,14 +155,14 @@ class ParameterInfo:
     """
 
     name: str
-    param_type: type
+    param_type: object
     default_value: object
     is_required: bool
     _description: Optional[str]
     _description_owner: Optional[type]
 
     def __init__(
-        self, name: str, param_type: type, default_value: object, is_required: bool,
+        self, name: str, param_type: object, default_value: object, is_required: bool,
         description: Optional[str] = None, *, description_owner: Optional[type] = None,
     ):
         object.__setattr__(self, "name", name)
@@ -190,27 +190,40 @@ class ParameterInfo:
     def __hash__(self) -> int:
         return hash((self.name, self.param_type, self.default_value, self.is_required, self.description))
 
-    def _replace(self, **changes: object) -> "ParameterInfo":
+    def _replace(
+        self,
+        *,
+        name: object = dataclasses.MISSING,
+        param_type: object = dataclasses.MISSING,
+        default_value: object = dataclasses.MISSING,
+        is_required: object = dataclasses.MISSING,
+        description: object = dataclasses.MISSING,
+    ) -> "ParameterInfo":
         """Replace declared fields through the same public parameter owner."""
-        values = dict(
-            name=self.name, param_type=self.param_type,
-            default_value=self.default_value, is_required=self.is_required,
-            description=self._description,
+        resolved_name = self.name if name is dataclasses.MISSING else str(name)
+        resolved_type = self.param_type if param_type is dataclasses.MISSING else param_type
+        resolved_default = (
+            self.default_value if default_value is dataclasses.MISSING else default_value
         )
-        unknown = changes.keys() - values.keys()
-        if unknown:
-            raise ValueError(f"Got unexpected field names: {sorted(unknown)!r}")
+        resolved_required = (
+            self.is_required if is_required is dataclasses.MISSING else bool(is_required)
+        )
+        resolved_desc = self._description
         owner = self._description_owner
-        if "description" in changes:
+        if description is not dataclasses.MISSING:
+            resolved_desc = None if description is None else str(description)
             owner = None
-        elif "name" in changes and changes["name"] != self.name:
-            # A renamed field keeps the original declaration's help, rather
-            # than querying a different field in the same source class.
-            values["description"] = self.description
+        elif name is not dataclasses.MISSING and resolved_name != self.name:
+            resolved_desc = self.description
             owner = None
-        values.update(changes)
-        return type(self)(**values, description_owner=owner)
-
+        return type(self)(
+            name=resolved_name,
+            param_type=resolved_type,
+            default_value=resolved_default,
+            is_required=resolved_required,
+            description=resolved_desc,
+            description_owner=owner,
+        )
 
 class DocstringInfo(NamedTuple):
     """Information extracted from a docstring."""
