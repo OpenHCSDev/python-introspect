@@ -29,7 +29,7 @@
       {
         "path": "src/python_introspect/signature_analyzer.py",
         "role": "SignatureAnalyzer and ParameterInfo implementation.",
-        "sha256": "20fbf1b8e648ec7df087cfb7ae980f152fcbbc6f7c4737deebc76e9e9a02c172"
+        "sha256": "c2a1253f26c9400c4c784b816375050b2e3c0489214cb6dc665016eb4740acfd"
       }
     ],
     "diataxis": "tutorial",
@@ -117,7 +117,7 @@
       {
         "path": "src/python_introspect/public_api.py",
         "role": "Exported public API definitions.",
-        "sha256": "b9ee85614ca83e6f68269173212e6da603680ed17dca84f3c5d56b4f4cd4379a"
+        "sha256": "9fa37f18c2b7bc367ee83434d1af48a366005a54852cf29b25bb088d1a41d7e8"
       }
     ],
     "diataxis": "reference",
