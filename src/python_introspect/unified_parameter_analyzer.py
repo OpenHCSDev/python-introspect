@@ -12,7 +12,7 @@ Replaces the fragmented approach of SignatureAnalyzer vs FieldIntrospector.
 import inspect
 import dataclasses
 from abc import ABC, abstractmethod
-from typing import Dict, Union, Callable, Type, Any, Optional, ClassVar
+from typing import Dict, Union, Callable, Type, Optional, ClassVar
 from weakref import WeakKeyDictionary
 
 from metaclass_registry import AutoRegisterMeta

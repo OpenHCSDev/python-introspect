@@ -15,17 +15,20 @@ import inspect
 from abc import ABC, ABCMeta
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
-from typing import Any
+from typing import TypeVar
 from typing import get_type_hints
 from weakref import WeakKeyDictionary
 
 
+_KT = TypeVar("_KT")
+_VT = TypeVar("_VT")
+_EnableableT = TypeVar("_EnableableT")
 _ENABLEABLE_TAG = object()
-_enableable_objects: WeakKeyDictionary[Any, object] = WeakKeyDictionary()
-_enableable_objects_by_id: dict[int, tuple[Any, object]] = {}
+_enableable_objects: WeakKeyDictionary[object, object] = WeakKeyDictionary()
+_enableable_objects_by_id: dict[int, tuple[object, object]] = {}
 
 
-def _remember_enableable(obj: Any) -> None:
+def _remember_enableable(obj: object) -> None:
     """Record explicit enableable branding without mutating the object."""
     try:
         _enableable_objects[obj] = _ENABLEABLE_TAG
@@ -33,7 +36,7 @@ def _remember_enableable(obj: Any) -> None:
         _enableable_objects_by_id[id(obj)] = (obj, _ENABLEABLE_TAG)
 
 
-def _is_marked_enableable(obj: Any) -> bool:
+def _is_marked_enableable(obj: object) -> bool:
     """Return whether an object was explicitly branded as enableable."""
     try:
         if _enableable_objects.get(obj) is _ENABLEABLE_TAG:
@@ -48,7 +51,7 @@ def _is_marked_enableable(obj: Any) -> bool:
 class EnableableMeta(ABCMeta):
     """Metaclass enabling nominal isinstance checks for branded callables."""
 
-    def __instancecheck__(cls, instance: Any) -> bool:  # type: ignore[override]
+    def __instancecheck__(cls, instance: object) -> bool:
         if _is_marked_enableable(instance):
             return True
         return super().__instancecheck__(instance)
@@ -88,24 +91,24 @@ class Enableable(ABC, metaclass=EnableableMeta):
         )
 
     @classmethod
-    def parameter_in(cls, values: Mapping[Any, Any]) -> bool:
+    def parameter_in(cls, values: Mapping[object, object]) -> bool:
         """Return whether a kwargs-like mapping carries the enable parameter."""
         return cls.require_parameter_name() in values
 
     @classmethod
-    def is_parameter_key(cls, key: Any) -> bool:
+    def is_parameter_key(cls, key: object) -> bool:
         """Return whether key names the enable parameter."""
         return key == cls.require_parameter_name()
 
     @classmethod
-    def disabled_in(cls, values: Mapping[Any, Any]) -> bool:
+    def disabled_in(cls, values: Mapping[object, object]) -> bool:
         """Return whether a kwargs-like mapping explicitly disables execution."""
         if not cls.parameter_in(values):
             return False
         return values[cls.require_parameter_name()] is False
 
     @classmethod
-    def without_parameter(cls, values: Mapping[Any, Any]) -> dict[Any, Any]:
+    def without_parameter(cls, values: Mapping[_KT, _VT]) -> dict[_KT, _VT]:
         """Return a copy of mapping values without the enable parameter."""
         return {
             key: value
@@ -114,7 +117,7 @@ class Enableable(ABC, metaclass=EnableableMeta):
         }
 
 
-def is_enableable(obj: Any) -> bool:
+def is_enableable(obj: object) -> bool:
     """Return True iff obj is nominally Enableable.
 
     Works for both instances (using isinstance) and classes (using issubclass).
@@ -135,7 +138,7 @@ def is_enableable(obj: Any) -> bool:
         return isinstance(obj, Enableable)
 
 
-def mark_enableable(obj: Any, *, enabled_default: bool = True) -> Any:
+def mark_enableable(obj: _EnableableT, *, enabled_default: bool = True) -> _EnableableT:
     """Nominally brand an object/callable as Enableable.
 
     This does not wrap and does not change call semantics.

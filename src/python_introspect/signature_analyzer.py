@@ -15,7 +15,7 @@ from functools import lru_cache
 import dataclasses
 import re
 from abc import ABC, abstractmethod
-from typing import Annotated, Any, Dict, Callable, get_type_hints, NamedTuple, Union, Optional, Type, List, ClassVar, Tuple, get_args, get_origin, Iterable
+from typing import Annotated, Dict, Callable, get_type_hints, NamedTuple, Union, Optional, Type, List, ClassVar, Tuple, get_args, get_origin, Iterable
 from weakref import WeakKeyDictionary
 
 from dataclasses import dataclass, field
@@ -30,7 +30,7 @@ from .docstring_annotations import infer_parameter_annotation
 
 # Namespace providers: functions that return Dict[str, Any] for get_type_hints()
 # Used to resolve forward references supplied by host frameworks.
-_namespace_providers: List[Callable[[], Dict[str, Any]]] = []
+_namespace_providers: List[Callable[[], Dict[str, object]]] = []
 
 # Type resolvers: functions that map types to their "real" types
 # e.g., framework proxy types -> their public dataclass types
@@ -39,7 +39,7 @@ _signature_analysis_targets: WeakKeyDictionary[object, Callable] = WeakKeyDictio
 _signature_analysis_targets_by_id: Dict[int, tuple[object, Callable]] = {}
 
 
-def register_namespace_provider(provider: Callable[[], Dict[str, Any]]) -> None:
+def register_namespace_provider(provider: Callable[[], Dict[str, object]]) -> None:
     """Register a namespace provider for forward reference resolution.
 
     The provider function should return a dict of names to types/values
@@ -100,9 +100,9 @@ def signature_analysis_target(target: Callable) -> Callable:
         current = projected
 
 
-def _get_extended_namespace() -> Dict[str, Any]:
+def _get_extended_namespace() -> Dict[str, object]:
     """Get combined namespace from all registered providers."""
-    result: Dict[str, Any] = {}
+    result: Dict[str, object] = {}
     for provider in _namespace_providers:
         try:
             result.update(provider())
@@ -120,7 +120,7 @@ def _resolve_type(t: type) -> type:
     return t  # No resolver handled it, return as-is
 
 
-def _parameter_annotation_help(annotation: Any) -> tuple[Any, Optional[str]]:
+def _parameter_annotation_help(annotation: object) -> tuple[object, Optional[str]]:
     """Return the base annotation and optional user help from Annotated metadata."""
     if get_origin(annotation) is not Annotated:
         return annotation, None
@@ -156,13 +156,13 @@ class ParameterInfo:
 
     name: str
     param_type: type
-    default_value: Any
+    default_value: object
     is_required: bool
     _description: Optional[str]
     _description_owner: Optional[type]
 
     def __init__(
-        self, name: str, param_type: type, default_value: Any, is_required: bool,
+        self, name: str, param_type: type, default_value: object, is_required: bool,
         description: Optional[str] = None, *, description_owner: Optional[type] = None,
     ):
         object.__setattr__(self, "name", name)
@@ -190,7 +190,7 @@ class ParameterInfo:
     def __hash__(self) -> int:
         return hash((self.name, self.param_type, self.default_value, self.is_required, self.description))
 
-    def _replace(self, **changes: Any) -> "ParameterInfo":
+    def _replace(self, **changes: object) -> "ParameterInfo":
         """Replace declared fields through the same public parameter owner."""
         values = dict(
             name=self.name, param_type=self.param_type,
@@ -294,13 +294,11 @@ class DocstringSection(ABC, metaclass=AutoRegisterMeta):
     def section_for_header(
         cls,
         line: str,
-        next_line: Optional[str],
+        next_line: str = "",
     ) -> Optional["DocstringSection"]:
         """Return the section selected by this line, if it is a header."""
         normalized = line.lower()
-        numpy_separator_follows = (
-            next_line is not None and next_line.strip().startswith("-")
-        )
+        numpy_separator_follows = next_line.strip().startswith("-")
         for section_cls in cls.__registry__.values():
             section = section_cls()
             if normalized in section.colon_headers:
@@ -522,7 +520,7 @@ class DocstringExtractor:
         current_section = DocstringSection.initial()
 
         for i, line_value in enumerate(lines):
-            next_line = lines[i + 1] if i + 1 < len(lines) else None
+            next_line = lines[i + 1] if i + 1 < len(lines) else ""
             header_section = DocstringSection.section_for_header(
                 line_value.strip(),
                 next_line,
@@ -715,8 +713,8 @@ class CallableAnalysisContext:
 
     target: Callable
     signature: inspect.Signature
-    globalns: Dict[str, Any]
-    annotations: Dict[str, Any]
+    globalns: Dict[str, object]
+    annotations: Dict[str, object]
     display_name: str
 
     @classmethod
@@ -762,7 +760,7 @@ class CallableAnalysisContext:
         # has final authority over colliding names.
         return (target, unwrapped)
 
-    def type_hints(self) -> Dict[str, Any]:
+    def type_hints(self) -> Dict[str, object]:
         """Resolve type hints using the context-owned namespace."""
         return get_type_hints(
             self.target,
@@ -791,7 +789,8 @@ def _class_node_for_qualname(tree: ast.AST, qualname: str) -> Optional[ast.Class
     return None
 
 
-class ClassSourceDeclaration(NamedTuple):
+@dataclasses.dataclass(frozen=True, slots=True)
+class ClassSourceDeclaration:
     """Immutable located class source and its source-only documentation views."""
 
     source: str

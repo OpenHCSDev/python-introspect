@@ -2,7 +2,7 @@
 
 import pytest
 from dataclasses import dataclass, field
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict
 from python_introspect import (
     add_parameter_exclusions,
     UnifiedParameterAnalyzer,

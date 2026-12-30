@@ -259,27 +259,31 @@ def test_nested_resolution_preserves_annotation_metadata_and_literal_values():
         validate_annotated_dataclass(RecursiveSequenceNode("parent", ({"name": "child"},)))
 
 
-def test_inherited_nested_types_use_the_declaring_module_namespace(monkeypatch):
+def test_inherited_nested_types_use_the_declaring_module_namespace():
     import sys
     from types import ModuleType
 
     base_module = ModuleType("sequence_base_declaration")
     child_module = ModuleType("sequence_child_declaration")
-    monkeypatch.setitem(sys.modules, base_module.__name__, base_module)
-    monkeypatch.setitem(sys.modules, child_module.__name__, child_module)
-    exec(
-        'from dataclasses import dataclass\nfrom collections.abc import Sequence\n'
-        '@dataclass\nclass Leaf:\n    name: str\n'
-        '@dataclass\nclass Base:\n    children: Sequence["Leaf"]\n',
-        vars(base_module),
-    )
-    exec(
-        'from sequence_base_declaration import Base\n'
-        'Leaf = int\nclass Child(Base):\n    pass\n',
-        vars(child_module),
-    )
-    result = dataclass_from_mapping(child_module.Child, {"children": [{"name": "child"}]})
-    assert isinstance(result.children[0], base_module.Leaf)
+    sys.modules[base_module.__name__] = base_module
+    sys.modules[child_module.__name__] = child_module
+    try:
+        exec(
+            'from dataclasses import dataclass\nfrom collections.abc import Sequence\n'
+            '@dataclass\nclass Leaf:\n    name: str\n'
+            '@dataclass\nclass Base:\n    children: Sequence["Leaf"]\n',
+            vars(base_module),
+        )
+        exec(
+            'from sequence_base_declaration import Base\n'
+            'Leaf = int\nclass Child(Base):\n    pass\n',
+            vars(child_module),
+        )
+        result = dataclass_from_mapping(child_module.Child, {"children": [{"name": "child"}]})
+        assert isinstance(result.children[0], base_module.Leaf)
+    finally:
+        sys.modules.pop(child_module.__name__, None)
+        sys.modules.pop(base_module.__name__, None)
 
 
 WireValue = (

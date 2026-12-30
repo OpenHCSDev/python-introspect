@@ -14,3 +14,8 @@ modules.
 
    Register a process-local resolver that maps an application proxy type to its
    public type. A resolver returns ``None`` when it does not own the candidate.
+
+Declared ParameterInfo fields
+-----------------------------
+
+.. openhcsdev-dataclass-fields:: python_introspect.signature_analyzer:ParameterInfo

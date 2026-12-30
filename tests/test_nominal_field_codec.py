@@ -514,7 +514,7 @@ def test_errors_serves_declaration_sealed_and_fold() -> None:
     class InternalBase(Sealed):
         pass
 
-    assert issubclass(InternalBase, Sealed)
+    assert Sealed in InternalBase.__mro__
 
     @dataclass(frozen=True)
     class SumFold(Accumulates):
@@ -781,7 +781,7 @@ def test_native_value_decoder_constraints_and_constructor_admission() -> None:
         "_TupleConstructorNormalizer",
         "_PydanticWireIngress",
     ):
-        assert not hasattr(fc_mod, deleted_slop), f"{deleted_slop} should be deleted"
+        assert deleted_slop not in vars(fc_mod), f"{deleted_slop} should be deleted"
 
     rec = _Rung5UnifiedRecord(
         token="tok_alpha1",  # type: ignore[arg-type]
