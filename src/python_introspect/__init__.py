@@ -9,70 +9,11 @@ Extensibility:
     type resolution for framework-specific types (lazy configs, proxies, etc.)
 """
 
-__version__ = "0.5.5"
+__version__ = "0.6.0"
 
-from .signature_analyzer import (
-    SignatureAnalyzer,
-    ParameterInfo,
-    DocstringInfo,
-    DocstringExtractor,
-    # Plugin registration
-    register_namespace_provider,
-    register_type_resolver,
-    set_signature_analysis_target,
-    signature_analysis_target,
-)
-from .unified_parameter_analyzer import (
-    UnifiedParameterAnalyzer,
-    add_parameter_exclusions,
-    set_parameter_exclusions,
-    parameter_exclusions,
-)
-from .exceptions import (
-    IntrospectionError,
-    SignatureAnalysisError,
-    DocstringParsingError,
-    TypeResolutionError,
-)
-from .enableable import (
-    Enableable,
-    is_enableable,
-    mark_enableable,
-)
-from .choices import AnnotationChoices, declared_annotation_choices
 from python_introspect.field_label import DeclaredDisplayLabel, FieldLabel, declared_field_label
-from .validation import (
-    AnnotatedDataclassValidationMixin,
-    AnnotationValidationError,
-    overlay_non_none_dataclass,
-    validate_annotated_dataclass,
-    validate_annotation_value,
-)
-from .dataclass_projection import (
-    dataclass_from_mapping,
-    project_dataclass,
-)
-from .jsonable import (
-    JsonDecodable,
-    JsonObject,
-    JsonScalar,
-    JsonValue,
-    RegisteredClassChoices,
-    MemberFamily,
-    registered_class_from_key,
-    to_jsonable,
-)
-from .public_api import (
-    declared_public_names,
-    exported_public_names,
-    is_declared_public_name,
-    lazy_exports,
-    public_names_from_objects,
-)
-from .environment_projection import (
-    EnvironmentVariable,
-    overlay_dataclass_from_environment,
-)
+
+from . import nominal
 from .annotation_types import (
     coerce_enum_member,
     declared_enum_type,
@@ -90,87 +31,200 @@ from .annotation_types import (
     resolve_optional,
 )
 from .callable_declaration import callable_declaration_kwargs
+from .choices import AnnotationChoices, declared_annotation_choices
+from .dataclass_projection import (
+    dataclass_from_mapping,
+    project_dataclass,
+)
+from .enableable import (
+    Enableable,
+    is_enableable,
+    mark_enableable,
+)
+from .environment_projection import (
+    EnvironmentVariable,
+    overlay_dataclass_from_environment,
+)
+from .exceptions import (
+    DocstringParsingError,
+    IntrospectionError,
+    SignatureAnalysisError,
+    TypeResolutionError,
+)
+from .jsonable import (
+    JsonDecodable,
+    JsonObject,
+    JsonScalar,
+    JsonValue,
+    MemberFamily,
+    RegisteredClassChoices,
+    registered_class_from_key,
+    to_jsonable,
+)
+from .public_api import (
+    declared_public_names,
+    exported_public_names,
+    is_declared_public_name,
+    lazy_exports,
+    public_names_from_objects,
+)
 from .runtime_parameter import RuntimeParameterDeclarationABC
-from . import nominal
+from .signature_analyzer import (
+    DocstringExtractor,
+    DocstringInfo,
+    ParameterInfo,
+    SignatureAnalyzer,
+    # Plugin registration
+    register_namespace_provider,
+    register_type_resolver,
+    set_signature_analysis_target,
+    signature_analysis_target,
+)
+from .static_class_semantics import (
+    NON_DATACLASS_POLICY,
+    UNSLOTTED_LAYOUT,
+    AttributeMember,
+    DataclassOptions,
+    DataclassPolicy,
+    DeclarationForm,
+    DeclaredSlotsLayout,
+    DynamicMemberForm,
+    DynamicRecordForm,
+    ExplicitClassForm,
+    FieldMember,
+    InconsistentC3MroError,
+    LookupConflict,
+    MethodMember,
+    NonDataclassPolicy,
+    SlotsLayout,
+    StaticClassDeclaration,
+    StaticMemberDeclaration,
+    StaticResolvedClass,
+    UnslottedLayout,
+    compute_c3_mro,
+    extract_module_class_declarations,
+    extract_module_import_bindings,
+    resolve_static_class_graph,
+    verify_class_quotient_soundness,
+)
+from .unified_parameter_analyzer import (
+    UnifiedParameterAnalyzer,
+    add_parameter_exclusions,
+    parameter_exclusions,
+    set_parameter_exclusions,
+)
+from .validation import (
+    AnnotatedDataclassValidationMixin,
+    AnnotationValidationError,
+    overlay_non_none_dataclass,
+    validate_annotated_dataclass,
+    validate_annotation_value,
+)
 
 __all__ = [
-    # Version
-    "__version__",
-    # Signature analysis
-    "SignatureAnalyzer",
-    "ParameterInfo",
-    "DocstringInfo",
-    "DocstringExtractor",
-    # Plugin registration
-    "register_namespace_provider",
-    "register_type_resolver",
-    "set_signature_analysis_target",
-    "signature_analysis_target",
-    # Unified analysis
-    "UnifiedParameterAnalyzer",
-    "add_parameter_exclusions",
-    "set_parameter_exclusions",
-    "parameter_exclusions",
-    # Exceptions
-    "IntrospectionError",
-    "SignatureAnalysisError",
-    "DocstringParsingError",
-    "TypeResolutionError",
-    # Enableable
-    "Enableable",
-    "is_enableable",
-    "mark_enableable",
+    # Static CPython class semantics
+    "NON_DATACLASS_POLICY",
+    "UNSLOTTED_LAYOUT",
     # Runtime annotation validation
     "AnnotatedDataclassValidationMixin",
-    "AnnotationValidationError",
-    "overlay_non_none_dataclass",
-    "validate_annotated_dataclass",
-    "validate_annotation_value",
     "AnnotationChoices",
-    "RegisteredClassChoices",
-    "JsonDecodable",
-    "declared_annotation_choices",
+    "AnnotationValidationError",
+    "AttributeMember",
+    "DataclassOptions",
+    "DataclassPolicy",
+    "DeclarationForm",
     "DeclaredDisplayLabel",
+    "DeclaredSlotsLayout",
+    "DocstringExtractor",
+    "DocstringInfo",
+    "DocstringParsingError",
+    "DynamicMemberForm",
+    "DynamicRecordForm",
+    # Enableable
+    "Enableable",
+    # Environment projection
+    "EnvironmentVariable",
+    "ExplicitClassForm",
     "FieldLabel",
-    "declared_field_label",
-    # Dataclass projection
-    "dataclass_from_mapping",
-    "project_dataclass",
+    "FieldMember",
+    "InconsistentC3MroError",
+    # Exceptions
+    "IntrospectionError",
+    "JsonDecodable",
     # JSON-native projection
     "JsonObject",
     "JsonScalar",
     "JsonValue",
+    "LookupConflict",
     "MemberFamily",
-    "registered_class_from_key",
-    "to_jsonable",
-    # Module public surfaces
-    "declared_public_names",
-    "exported_public_names",
-    "is_declared_public_name",
-    "lazy_exports",
-    "public_names_from_objects",
-    # Environment projection
-    "EnvironmentVariable",
-    "overlay_dataclass_from_environment",
+    "MethodMember",
+    "NonDataclassPolicy",
+    "ParameterInfo",
+    "RegisteredClassChoices",
+    # Runtime-supplied callable parameters
+    "RuntimeParameterDeclarationABC",
+    "SignatureAnalysisError",
+    # Signature analysis
+    "SignatureAnalyzer",
+    "SlotsLayout",
+    "StaticClassDeclaration",
+    "StaticMemberDeclaration",
+    "StaticResolvedClass",
+    "TypeResolutionError",
+    # Unified analysis
+    "UnifiedParameterAnalyzer",
+    "UnslottedLayout",
+    # Version
+    "__version__",
+    "add_parameter_exclusions",
+    # Callable declarations
+    "callable_declaration_kwargs",
     # Annotation type operations
     "coerce_enum_member",
+    "compute_c3_mro",
+    # Dataclass projection
+    "dataclass_from_mapping",
+    "declared_annotation_choices",
     "declared_enum_type",
+    "declared_field_label",
+    # Module public surfaces
+    "declared_public_names",
     "enum_import_path",
     "enum_input_values",
     "enum_member_names",
     "enum_member_type",
+    "exported_public_names",
+    "extract_module_class_declarations",
+    "extract_module_import_bindings",
     "get_enum_from_list",
+    "is_declared_public_name",
+    "is_enableable",
     "is_enum_type",
     "is_list_of_enums",
     "is_union_type",
+    "lazy_exports",
     "make_optional",
-    "optional_member_type",
-    "resolve_annotated",
-    "resolve_optional",
-    # Callable declarations
-    "callable_declaration_kwargs",
-    # Runtime-supplied callable parameters
-    "RuntimeParameterDeclarationABC",
+    "mark_enableable",
     # Nominal wire codec
     "nominal",
+    "optional_member_type",
+    "overlay_dataclass_from_environment",
+    "overlay_non_none_dataclass",
+    "parameter_exclusions",
+    "project_dataclass",
+    "public_names_from_objects",
+    # Plugin registration
+    "register_namespace_provider",
+    "register_type_resolver",
+    "registered_class_from_key",
+    "resolve_annotated",
+    "resolve_optional",
+    "resolve_static_class_graph",
+    "set_parameter_exclusions",
+    "set_signature_analysis_target",
+    "signature_analysis_target",
+    "to_jsonable",
+    "validate_annotated_dataclass",
+    "validate_annotation_value",
+    "verify_class_quotient_soundness",
 ]
