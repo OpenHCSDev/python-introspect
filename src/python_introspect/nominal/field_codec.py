@@ -94,7 +94,11 @@ from python_introspect.validation import (
 
 if TYPE_CHECKING:
     from pydantic import GetCoreSchemaHandler
+    from pydantic._internal._schema_generation_shared import GenerateJsonSchemaHandler
+    from pydantic.json_schema import CoreRef, DefsRef
     from pydantic_core import CoreSchema
+else:
+    CoreRef = str
 
 
 class DataclassInstance(Protocol):
@@ -108,6 +112,7 @@ _DescT = TypeVar("_DescT", bound="ValueDescription")
 V = TypeVar("V")
 _DirT_co = TypeVar("_DirT_co", covariant=True)
 _RepT = TypeVar("_RepT")
+_WireT = TypeVar("_WireT")
 _ValT_co = TypeVar("_ValT_co", covariant=True)
 D = TypeVar("D")
 K = TypeVar("K")
@@ -382,15 +387,30 @@ class SchemaDefinitions(Sealed):
     current: ClassVar[ContextVar[SchemaDefinitions]]
 
     @classmethod
-    def build(cls, render: Callable[[], dict[str, JsonValue]]) -> dict[str, JsonValue]:
-        if cls.current.get().active:
-            return render()
+    def build_isolated_parts(
+        cls, render: Callable[[], dict[str, JsonValue]]
+    ) -> tuple[dict[str, JsonValue], dict[str, dict[str, JsonValue]]]:
+        document = cls()
+        token = cls.current.set(document)
+        try:
+            return document.finish_parts(render())
+        finally:
+            cls.current.reset(token)
+
+    @classmethod
+    def build_isolated(cls, render: Callable[[], dict[str, JsonValue]]) -> dict[str, JsonValue]:
         document = cls()
         token = cls.current.set(document)
         try:
             return document.finish(render())
         finally:
             cls.current.reset(token)
+
+    @classmethod
+    def build(cls, render: Callable[[], dict[str, JsonValue]]) -> dict[str, JsonValue]:
+        if cls.current.get().active:
+            return render()
+        return cls.build_isolated(render)
 
     @classmethod
     def value(
@@ -414,7 +434,9 @@ class SchemaDefinitions(Sealed):
         definition.uses += 1
         return {"$ref": definition.reference}
 
-    def finish(self, schema: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    def finish_parts(
+        self, schema: dict[str, JsonValue]
+    ) -> tuple[dict[str, JsonValue], dict[str, dict[str, JsonValue]]]:
         references = {definition.reference: definition for definition in self.definitions.values()}
         shared = {
             reference for reference, definition in references.items() if definition.worth_sharing()
@@ -425,12 +447,19 @@ class SchemaDefinitions(Sealed):
             if reference not in shared
         }
         result = _SchemaNodeResolver.resolve_record(schema, unshared)
-        definitions: dict[str, JsonValue] = {
+        definitions: dict[str, dict[str, JsonValue]] = {
             definition.name: _SchemaNodeResolver.resolve_record(definition.encoded(), unshared)
             for definition in self.definitions.values()
             if definition.reference in shared
         }
-        return {**result, "$defs": definitions} if definitions else result
+        return result, definitions
+
+    def finish(self, schema: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        result, definitions = self.finish_parts(schema)
+        if not definitions:
+            return result
+        defs_payload: dict[str, JsonValue] = dict(definitions)
+        return {**result, "$defs": defs_payload}
 
 
 class _SchemaNodeResolver(MroDispatch):
@@ -439,14 +468,16 @@ class _SchemaNodeResolver(MroDispatch):
         cls,
         value: JsonValue,
         unshared: Mapping[str, SchemaDefinition],
+        remapped: Mapping[str, str] = {},
     ) -> JsonValue:
-        return cls.handler_for(value.__class__)(value, unshared)
+        return cls.handler_for(value.__class__)(value, unshared, remapped)
 
     @classmethod
     def resolve_record(
         cls,
         value: dict[str, JsonValue],
         unshared: Mapping[str, SchemaDefinition],
+        remapped: Mapping[str, str] = {},
     ) -> dict[str, JsonValue]:
         if "$id" in value:
             return value
@@ -454,36 +485,50 @@ class _SchemaNodeResolver(MroDispatch):
         if _is_str(reference) and reference in unshared:
             definition = unshared[reference]
             return {
-                **cls.resolve_record(definition.schema, unshared),
+                **cls.resolve_record(definition.schema, unshared, remapped),
                 **{
-                    key: cls.resolve(item, unshared) for key, item in value.items() if key != "$ref"
+                    key: cls.resolve(item, unshared, remapped)
+                    for key, item in value.items()
+                    if key != "$ref"
                 },
             }
-        return {key: cls.resolve(item, unshared) for key, item in value.items()}
+        if _is_str(reference) and reference in remapped:
+            return {
+                "$ref": remapped[reference],
+                **{
+                    key: cls.resolve(item, unshared, remapped)
+                    for key, item in value.items()
+                    if key != "$ref"
+                },
+            }
+        return {key: cls.resolve(item, unshared, remapped) for key, item in value.items()}
 
     @handles(list)
     @staticmethod
     def from_list(
         value: list[JsonValue],
         unshared: Mapping[str, SchemaDefinition],
+        remapped: Mapping[str, str] = {},
     ) -> list[JsonValue]:
-        return [_SchemaNodeResolver.resolve(item, unshared) for item in value]
+        return [_SchemaNodeResolver.resolve(item, unshared, remapped) for item in value]
 
     @handles(dict)
     @staticmethod
     def from_dict(
         value: dict[str, JsonValue],
         unshared: Mapping[str, SchemaDefinition],
+        remapped: Mapping[str, str] = {},
     ) -> dict[str, JsonValue]:
-        return _SchemaNodeResolver.resolve_record(value, unshared)
+        return _SchemaNodeResolver.resolve_record(value, unshared, remapped)
 
     @handles(object)
     @staticmethod
     def other(
         value: JsonValue,
         unshared: Mapping[str, SchemaDefinition],
+        remapped: Mapping[str, str] = {},
     ) -> JsonValue:
-        del unshared
+        del unshared, remapped
         return value
 
 
@@ -1710,6 +1755,7 @@ class DefaultedName(FamilyMember):
     def recorded_member(cls, name: object) -> type[Self]:
         return cls.member_or_default(name, DefaultExternalName)
 
+
 class ExternalName(ExternalField, DefaultedName, DeclaredFamily):
 
     @classmethod
@@ -2504,7 +2550,7 @@ class WireForm(FieldRepresentation[object]):
         raise TypeError("A read-only wire form is not decoded")
 
 
-class WireValue(WireForm):
+class WireValue(WireForm, Generic[_WireT]):
     """A value supplies its representation to the single field boundary."""
 
     __slots__ = ()
@@ -2524,11 +2570,12 @@ class WireValue(WireForm):
 
     @classmethod
     @abstractmethod
-    def from_wire(cls, data: JsonValue) -> Self: ...
+    def from_wire(cls, data: _WireT) -> Self: ...
 
     @classmethod
-    def decode(cls, value: object) -> Self:
-        return cls.from_wire(FieldCodec.encode(value))
+    def decode(cls, value: object) -> WireValue:
+        wire_cls: type[WireValue] = cls
+        return wire_cls.from_wire(FieldCodec.encode(value))
 
 
 class StrWireStructure(FieldRepresentation[_RepT]):
@@ -2653,10 +2700,26 @@ class ExternalJsonShape(FieldRepresentation[_RepT]):
 
     @classmethod
     def __get_pydantic_json_schema__(
-        cls, _core_schema: CoreSchema, _handler: object
+        cls, _core_schema: CoreSchema, handler: GenerateJsonSchemaHandler
     ) -> dict[str, JsonValue]:
-        del _core_schema, _handler
-        return FieldCodec.value_schema(cls)
+        del _core_schema
+        root, local_defs = SchemaDefinitions.build_isolated_parts(lambda: _build_value_schema(cls))
+        if not local_defs:
+            return root
+        generator = handler.generate_json_schema
+        remapped: dict[str, str] = {}
+        def_keys: dict[str, DefsRef] = {}
+        for key in local_defs:
+            defs_ref, ref_schema = generator.get_cache_defs_ref_schema(
+                CoreRef(f"{cls.__module__}.{cls.__qualname__}.{key}:0")
+            )
+            def_keys[key] = defs_ref
+            remapped[f"#/$defs/{key}"] = str(ref_schema["$ref"])
+        for key, raw_def in local_defs.items():
+            generator.definitions[def_keys[key]] = _SchemaNodeResolver.resolve_record(
+                raw_def, {}, remapped
+            )
+        return _SchemaNodeResolver.resolve_record(root, {}, remapped)
 
 
 class SingleValueEncoding(WireValue):
@@ -3028,9 +3091,7 @@ def _constructor_argument_plans(
     if record not in _CONSTRUCTOR_ARGUMENT_PLANS:
         declarations = FieldCodec._record_plan(record).declarations
         by_name = {plan.name: plan for plan in declarations}
-        positional = tuple(
-            plan for plan in declarations if plan.positional_init
-        )
+        positional = tuple(plan for plan in declarations if plan.positional_init)
         _CONSTRUCTOR_ARGUMENT_PLANS[record] = (positional, types.MappingProxyType(by_name))
     return _CONSTRUCTOR_ARGUMENT_PLANS[record]
 
@@ -3121,7 +3182,9 @@ class DeclaredRecord(RecordMember):
         """Encode this record nominally into compact UTF-8 JSON bytes."""
         from .field_codec import FieldCodec
 
-        return FieldCodec.compact(FieldCodec.encode(self, type(self)), allow_nan=allow_nan).encode("utf-8")
+        return FieldCodec.compact(FieldCodec.encode(self, type(self)), allow_nan=allow_nan).encode(
+            "utf-8"
+        )
 
     @classmethod
     def from_json_bytes(cls, raw: str | bytes) -> Self:
@@ -3184,9 +3247,7 @@ class FrozenRecordMember(RecordMember):
         if is_dataclass(self) and "__setattr__" not in vars(self.__class__):
             memo[id(self)] = dup
             for member_field in fields(self):
-                dup.__dict__[member_field.name] = deepcopy(
-                    self.__dict__[member_field.name], memo
-                )
+                dup.__dict__[member_field.name] = deepcopy(self.__dict__[member_field.name], memo)
         return dup
 
     def detached(self) -> Self:
@@ -3584,6 +3645,10 @@ class SequenceNumber(ValidatedScalar):
             raise MalformedRecord(f"{cls.__name__} is at least {cls.minimum}")
         return position
 
+    @classmethod
+    def schema(cls) -> dict[str, JsonValue]:
+        return {"type": "integer", "minimum": cls.minimum}
+
 
 class EnvelopeSequence(SequenceNumber):
     """A positive 1-based envelope sequence position."""
@@ -3595,10 +3660,6 @@ class ProjectionSequence(SequenceNumber):
     """A non-negative projection sequence position (0 before the first envelope)."""
 
     minimum = 0
-
-    @classmethod
-    def schema(cls) -> dict[str, JsonValue]:
-        return {"type": "integer", "minimum": cls.minimum}
 
 
 @dataclass(frozen=True)
@@ -3800,14 +3861,20 @@ class FieldCodec(MroDispatch, Sealed):
 
     @overload
     @classmethod
-    def decode_external(cls, annotation: TypeForm[T], value: object, record: Mapping[str, object]) -> T: ...
+    def decode_external(
+        cls, annotation: TypeForm[T], value: object, record: Mapping[str, object]
+    ) -> T: ...
 
     @overload
     @classmethod
-    def decode_external(cls, annotation: object, value: object, record: Mapping[str, object]) -> object: ...
+    def decode_external(
+        cls, annotation: object, value: object, record: Mapping[str, object]
+    ) -> object: ...
 
     @classmethod
-    def decode_external(cls, annotation: object, value: object, record: Mapping[str, object]) -> object:
+    def decode_external(
+        cls, annotation: object, value: object, record: Mapping[str, object]
+    ) -> object:
         return compile_decoder(annotation).decode_external(value, record)
 
     @overload
@@ -3836,14 +3903,17 @@ class FieldCodec(MroDispatch, Sealed):
 
     @classmethod
     def representation(
-        cls, annotation: object,
+        cls,
+        annotation: object,
     ) -> tuple[object, type[FieldRepresentation]]:
         """The value type and its declared representation, structural when unencoded."""
         return _resolve_representation(annotation)
 
     @classmethod
     def _value_representation(
-        cls, value: object, annotation: object,
+        cls,
+        value: object,
+        annotation: object,
     ) -> type[FieldRepresentation]:
         return cls.representation(annotation)[1].for_value(value)
 
@@ -3871,8 +3941,9 @@ class FieldCodec(MroDispatch, Sealed):
         parameters and dict as locals, keeping typing's None-to-NoneType and extras."""
         hints: dict[str, object] = {}
         for base in reversed(declaration.__mro__):
-            hints |= FieldCodec._evaluate_annotations(base, _get_annotations(
-                base, format=_AnnotationFormat.FORWARDREF))
+            hints |= FieldCodec._evaluate_annotations(
+                base, _get_annotations(base, format=_AnnotationFormat.FORWARDREF)
+            )
         arguments = FieldCodec._type_arguments(declaration)
         return {name: FieldCodec._substituted(hint, arguments) for name, hint in hints.items()}
 
@@ -3907,7 +3978,8 @@ class FieldCodec(MroDispatch, Sealed):
 
     @staticmethod
     def _evaluate_annotations(
-        declaration: type, annotations: dict[str, object],
+        declaration: type,
+        annotations: dict[str, object],
     ) -> dict[str, type[object]]:
         """One evaluator for complete records and individual compared fields."""
         own = types.ModuleType(declaration.__qualname__)
@@ -3918,26 +3990,37 @@ class FieldCodec(MroDispatch, Sealed):
             declaration, "__parameters__", ()
         )
         return get_type_hints(
-            own, globalns=vars(sys.modules[declaration.__module__]),
-            localns={param.__name__: param for param in type_params}
-            | dict(vars(declaration)), include_extras=True,
+            own,
+            globalns=vars(sys.modules[declaration.__module__]),
+            localns={param.__name__: param for param in type_params} | dict(vars(declaration)),
+            include_extras=True,
         )
 
     @classmethod
     def field_annotation(cls, record: type, name: str) -> type[object]:
         """A field resolves where it was declared, without evaluating unrelated annotations."""
         declarer = next(
-            owner for owner in record.__mro__
+            owner
+            for owner in record.__mro__
             if name in _get_annotations(owner, format=_AnnotationFormat.FORWARDREF)
         )
         annotations = _get_annotations(
-            declarer, format=_AnnotationFormat.FORWARDREF,
+            declarer,
+            format=_AnnotationFormat.FORWARDREF,
         )
         return cls._evaluate_annotations(declarer, {name: annotations[name]})[name]
 
     @overload
     @classmethod
-    def encode(cls, value: type[DeclaredFamily]) -> str: ...
+    def encode(cls, value: type[DeclaredFamily], annotation: object = None) -> str: ...
+
+    @overload
+    @classmethod
+    def encode(cls, value: JsonString, annotation: object = None) -> str: ...
+
+    @overload
+    @classmethod
+    def encode(cls, value: WireValue, annotation: object = None) -> JsonValue: ...
 
     @overload
     @classmethod
@@ -3953,8 +4036,11 @@ class FieldCodec(MroDispatch, Sealed):
 
     @staticmethod
     def compact(
-        value: object, *, ensure_ascii: bool = True,
-        sort_keys: bool = False, allow_nan: bool = True,
+        value: object,
+        *,
+        ensure_ascii: bool = True,
+        sort_keys: bool = False,
+        allow_nan: bool = True,
     ) -> str:
         """Write an already encoded JSON value without layout whitespace.
 
@@ -3962,8 +4048,11 @@ class FieldCodec(MroDispatch, Sealed):
         declared values pass through ``encode`` before this text boundary.
         """
         return json.dumps(
-            value, ensure_ascii=ensure_ascii, sort_keys=sort_keys,
-            allow_nan=allow_nan, separators=(",", ":"),
+            value,
+            ensure_ascii=ensure_ascii,
+            sort_keys=sort_keys,
+            allow_nan=allow_nan,
+            separators=(",", ":"),
         )
 
     @classmethod
@@ -3991,7 +4080,8 @@ class FieldCodec(MroDispatch, Sealed):
         """Construct comparison plans at the codec's declared-record boundary."""
         return tuple(
             recorded
-            for item in fields(record) if item.compare
+            for item in fields(record)
+            if item.compare
             for annotation in (cls.field_annotation(record, item.name),)
             for recorded in _select_field_plan(item, annotation)(
                 declared=item, _annotation=annotation
@@ -4092,17 +4182,21 @@ class FieldCodec(MroDispatch, Sealed):
 
     @classmethod
     def decode_record(
-        cls, target: type[T], data: object, *,
+        cls,
+        target: type[T],
+        data: object,
+        *,
         field_types: Mapping[str, type[object]] = types.MappingProxyType({}),
     ) -> T:
         """Decode declared fields, with nominal narrowing supplied by their contextual owner."""
         decoder = _RecordDecoder(target)
         for name, narrowed in field_types.items():
             annotation, _ = cls.representation(cls.field_plan(target, name).annotation)
-            if not any(issubclass(narrowed, base) for base in _nominal_candidates(_is_type, annotation)):
+            if not any(
+                issubclass(narrowed, base) for base in _nominal_candidates(_is_type, annotation)
+            ):
                 raise TypeError(f"{target.__name__}.{name} cannot widen its declared type")
-        return (decoder.decode_selected(
-            data, {}, field_types=field_types))
+        return decoder.decode_selected(data, {}, field_types=field_types)
 
     @classmethod
     def argument_fields(cls, target: type) -> tuple[FieldPlan, ...]:
@@ -4118,11 +4212,14 @@ class FieldCodec(MroDispatch, Sealed):
     def decode_arguments(cls, target: type[T], arguments: argparse.Namespace) -> T:
         """Argparse contributes only raw input; field plans own its conversion."""
         raw = vars(arguments)
-        return cls.decode_record(target, {
-            entry.key: entry.argument_normalizer(raw[entry.key])
-            for entry in cls.argument_fields(target)
-            if entry.key in raw
-        })
+        return cls.decode_record(
+            target,
+            {
+                entry.key: entry.argument_normalizer(raw[entry.key])
+                for entry in cls.argument_fields(target)
+                if entry.key in raw
+            },
+        )
 
     @classmethod
     def encode_arguments(cls, target: type, value: object) -> tuple[str, ...]:
@@ -4140,7 +4237,14 @@ class FieldCodec(MroDispatch, Sealed):
         return {key: plans[key].editor_payload(value) for key, value in values.items()}
 
     @classmethod
-    def decode_selected(cls, target: type[T], data: object, selections: Mapping[tuple[type, str], object], *, fields: tuple[str, ...]) -> T:
+    def decode_selected(
+        cls,
+        target: type[T],
+        data: object,
+        selections: Mapping[tuple[type, str], object],
+        *,
+        fields: tuple[str, ...],
+    ) -> T:
         """Decode selected mapping keys by their declaring record and field, not wire shape."""
         entries = tuple(
             entry for entry in cls._record_plan(target).bindings if entry.name in fields
@@ -4201,7 +4305,8 @@ class FieldCodec(MroDispatch, Sealed):
 
     @staticmethod
     def alternatives_schema(
-        combinator: Literal["anyOf", "oneOf"], alternatives: list[dict[str, JsonValue]],
+        combinator: Literal["anyOf", "oneOf"],
+        alternatives: list[dict[str, JsonValue]],
     ) -> dict[str, JsonValue]:
         """An alternative schema with no possible member rejects every value."""
         return {combinator: list[JsonValue](alternatives)} if alternatives else {"not": {}}
@@ -4217,7 +4322,9 @@ class FieldCodec(MroDispatch, Sealed):
         return _build_value_schema(annotation)
 
     @classmethod
-    def project(cls, value: object, view: type[ViewExclusion], annotation: object = None) -> JsonValue:
+    def project(
+        cls, value: object, view: type[ViewExclusion], annotation: object = None
+    ) -> JsonValue:
         """Encode a redacted view using field exclusions and owned properties.
 
         A family record carries its tag at every depth, as in its wire form.
@@ -4228,7 +4335,9 @@ class FieldCodec(MroDispatch, Sealed):
         return cls._value_representation(value, annotation).project_view(value, view, annotation)
 
     @classmethod
-    def _project_structure(cls, value: object, view: type[ViewExclusion], annotation: object) -> JsonValue:
+    def _project_structure(
+        cls, value: object, view: type[ViewExclusion], annotation: object
+    ) -> JsonValue:
         return _StructureProjector.project(value, view, annotation)
 
     @classmethod
@@ -4262,13 +4371,14 @@ class FieldCodec(MroDispatch, Sealed):
     def view_columns(cls, declaration: type, view: type[ViewExclusion]) -> tuple[ViewColumn, ...]:
         """One column source for native tables and plain-text views."""
         return (
-            *(plan for plan in cls.recorded_field_plans(declaration)
-              if not plan.excluded_in(view)),
+            *(plan for plan in cls.recorded_field_plans(declaration) if not plan.excluded_in(view)),
             *cls.projections(declaration, view).values(),
         )
 
     @staticmethod
-    def projections(declaration: object, view: type[ViewExclusion]) -> types.MappingProxyType[str, Projected]:
+    def projections(
+        declaration: object, view: type[ViewExclusion]
+    ) -> types.MappingProxyType[str, Projected]:
         if not _is_type(declaration):
             return types.MappingProxyType({})
         return _cached_projections(declaration, view)
@@ -5296,9 +5406,7 @@ class UnionDecoder(_SharedValueEncoder[_ValT_co], _ContextDecoder[_ValT_co]):
                 except MalformedRecord as error:
                     errors[:] = [errors[0].kept_over(error) if errors else error]
             chosen = errors[0]
-            raise MalformedRecord(
-                f"Value does not match {self.target}: {chosen}"
-            ) from chosen
+            raise MalformedRecord(f"Value does not match {self.target}: {chosen}") from chosen
         finally:
             errors.clear()
             chosen = MalformedRecord()
@@ -6170,7 +6278,9 @@ def _extract_value_constraints(annotation: object) -> tuple[object, ...]:
     if get_origin(unwrapped) is not Annotated:
         return ()
     inner, *metadata = get_args(unwrapped)
-    found: list[object] = [] if _is_json_value_alias(inner) else list(_extract_value_constraints(inner))
+    found: list[object] = (
+        [] if _is_json_value_alias(inner) else list(_extract_value_constraints(inner))
+    )
     for item in metadata:
         _CONSTRAINT_EXTRACTOR.dispatch_sync(item, found)
     return tuple(found)
@@ -6390,8 +6500,6 @@ class ReportedError(Exception, metaclass=ProjectedMroMeta):
 
     def __str__(self) -> str:
         return f"{self.kind}: {self.message}"
-
-
 
 
 def _is_reported_error_subclass(candidate: type) -> TypeIs[type[ReportedError]]:
@@ -6719,4 +6827,3 @@ class SharedJson:
 
     def decode(self, declaration: TypeForm[_SharedDecodedT]) -> _SharedDecodedT:
         return FieldCodec.decode_shared(declaration, list(self.expanded()))
-

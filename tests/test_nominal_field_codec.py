@@ -849,7 +849,6 @@ def test_native_value_decoder_constraints_and_constructor_admission() -> None:
         FieldCodec.decode(SignedSplit, -1)
 
 
-
 from python_introspect.nominal import OmittedWireValue
 
 
@@ -963,8 +962,6 @@ def test_omitted_wire_value_tristate_and_unified_json_value() -> None:
     assert captured.decode(list[dict[str, NominalJsonValue]]) == [{"k": [1, 2]}, {"k": [1, 2]}]
 
 
-
-
 def test_v053_opaque_union_and_record_member_fits_wire() -> None:
     union_type = Annotated[GrantToken, GrantTokenSpelling] | AbsentEndpoint
     assert [FieldCodec.encode(AbsentEndpoint(), union_type)] == [None]
@@ -1010,3 +1007,61 @@ def test_choice_class_encode_and_typed_field_representation() -> None:
     assert FieldCodec.decode(type[_SampleDecision], encoded_choice) is _ApproveDecision
     assert _UpperTagWire.encode("abc") == "ABC"
     assert _UpperTagWire.decode("ABC") == "abc"
+
+
+from pydantic import BaseModel
+from typing_extensions import Self
+
+from python_introspect.nominal.field_codec import (
+    EnvelopeSequence,
+    ExternalJsonShape,
+    JsonValue,
+    ProjectionSequence,
+    SchemaDefinitions,
+    WireValue,
+)
+
+
+def test_sequence_number_schemas_and_typed_wire_value() -> None:
+    assert EnvelopeSequence.schema() == {"type": "integer", "minimum": 1}
+    assert ProjectionSequence.schema() == {"type": "integer", "minimum": 0}
+
+    @dataclass(frozen=True)
+    class _TaggedItems(WireValue[list[JsonValue]]):
+        entries: tuple[str, ...]
+
+        def to_wire(self) -> JsonValue:
+            return list(self.entries)
+
+        @classmethod
+        def from_wire(cls, data: list[JsonValue]) -> Self:
+            return cls(tuple(str(x) for x in data))
+
+    sample = _TaggedItems(("wire_entry_one", "wire_entry_two"))
+    encoded = FieldCodec.encode(sample)
+    assert encoded == ["wire_entry_one", "wire_entry_two"]
+    assert FieldCodec.decode(_TaggedItems, encoded) == sample
+
+
+def test_nested_pydantic_external_json_shape_isolates_schema_definitions() -> None:
+    @dataclass(frozen=True)
+    class _SharedLeaf(DeclaredRecord):
+        alpha: str
+        beta: int
+        gamma: str
+        delta: bool
+
+    @dataclass(frozen=True)
+    class _NominalPayload(DeclaredRecord, ExternalJsonShape):
+        first: _SharedLeaf
+        second: _SharedLeaf
+        third: _SharedLeaf
+        fourth: _SharedLeaf
+
+    class _PydanticEnvelope(BaseModel):
+        payload: _NominalPayload
+
+    outer_schema = SchemaDefinitions.build(lambda: _PydanticEnvelope.model_json_schema())
+    assert "properties" in outer_schema
+    assert "$defs" in outer_schema
+    assert outer_schema["$defs"] != {}
