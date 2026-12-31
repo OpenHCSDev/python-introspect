@@ -3,21 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import (
-    TYPE_CHECKING,
-    ForwardRef,
-    Mapping as _TypingMapping,
-    Sequence as _TypingSequence,
-    TypeAlias,
-)
+from typing import TYPE_CHECKING, ForwardRef, TypeAlias
 from typing_extensions import TypeAliasType
 
 JsonScalarValue: TypeAlias = str | int | float | bool | None
 if TYPE_CHECKING:
     JsonValue: TypeAlias = (
         JsonScalarValue
-        | _TypingSequence["JsonValue"]
-        | _TypingMapping[str, "JsonValue"]
+        | list["JsonValue"]
+        | dict[str, "JsonValue"]
     )
 else:
     _JSON_VALUE_REFERENCE = ForwardRef("JsonValue", module=__name__)
