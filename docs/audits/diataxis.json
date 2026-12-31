@@ -7,7 +7,7 @@
       {
         "path": "src/python_introspect/__init__.py",
         "role": "Public package exports and version authority.",
-        "sha256": "e979dfd34aded40be43cec61c08b38f289face0b134bedc170a7d0d2af937e8b"
+        "sha256": "0c635acab9479be26c68bf5fc89bd4c25a43101ea290d012adba76f6b511dfcd"
       }
     ],
     "diataxis": "tutorial",
@@ -73,7 +73,7 @@
       {
         "path": "pyproject.toml",
         "role": "Package extras, pytest settings, and release-ops configuration.",
-        "sha256": "6332427e073b68d506f1da0a564f94ea549ce8809d06d72394af0ac0b41d183e"
+        "sha256": "306ec9fa546322d1d3ac74415be78503a72d8d4ef54c8e5c3c89faff9a569ba8"
       }
     ],
     "diataxis": "how-to",

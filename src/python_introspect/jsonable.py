@@ -170,9 +170,19 @@ def _jsonable_callable(value: Callable[..., object]) -> JsonValue:
     }
 
 
+def _registered_type_key_attribute(value: AutoRegisterMeta) -> str:
+    for owner in value.__mro__:
+        owner_vars = vars(owner)
+        if "__registry_config__" in owner_vars:
+            return str(owner_vars["__registry_config__"].key_attribute)
+        if "__registry_key__" in owner_vars:
+            return str(owner_vars["__registry_key__"])
+    return "_registry_key"
+
+
 @to_jsonable.register(AutoRegisterMeta)
 def _jsonable_registered_type(value: AutoRegisterMeta) -> JsonValue:
-    key_attribute = value.__registry_key__
+    key_attribute = _registered_type_key_attribute(value)
     declaring_owner = next(
         (owner for owner in value.__mro__ if key_attribute in vars(owner)),
         None,
