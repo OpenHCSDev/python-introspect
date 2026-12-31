@@ -514,3 +514,34 @@ def test_concrete_subclasses_excludes_dataclass_slots_pre_gc_ghost() -> None:
     fam = MemberFamily.declared_by(SlottedFamilyBase)
     assert fam is not None
     assert fam.members() == (SlottedAlpha, SlottedBeta)
+
+
+def test_jsonable_and_registered_class_choices_support_registry_config_key_attribute() -> None:
+    from collections.abc import Hashable
+    from metaclass_registry import RegistryConfig
+
+    registry: dict[Hashable, type] = {}
+
+    class ConfiguredArtifactKind(metaclass=AutoRegisterMeta):
+        __registry_config__ = RegistryConfig(
+            registry_dict=registry,
+            key_attribute="value",
+            skip_if_no_key=True,
+            registry_name="configured_artifact_kinds",
+        )
+
+    class SpecialKind(ConfiguredArtifactKind):
+        value = "special"
+
+    class TableKind(ConfiguredArtifactKind):
+        value = "table"
+
+    assert registered_class_from_key(ConfiguredArtifactKind, "special") is SpecialKind
+    assert to_jsonable(SpecialKind) == "special"
+    choices = RegisteredClassChoices(ConfiguredArtifactKind)
+    assert dict(choices.labelled_choices()) == {
+        "special": SpecialKind,
+        "table": TableKind,
+    }
+    with pytest.raises(TypeError, match="has no declared 'value' key"):
+        to_jsonable(ConfiguredArtifactKind)
