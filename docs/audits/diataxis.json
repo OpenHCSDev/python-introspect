@@ -7,7 +7,7 @@
       {
         "path": "src/python_introspect/__init__.py",
         "role": "Public package exports and version authority.",
-        "sha256": "964598ca3ca347ee2894a6278d4195ed57416309159dc13e25bbb2979dca5c57"
+        "sha256": "be44dedc866ddae3f0c5164dfa3e10e970314e70718dcef67fc4f4e5fb9cda02"
       }
     ],
     "diataxis": "tutorial",
