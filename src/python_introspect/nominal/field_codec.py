@@ -4011,7 +4011,15 @@ class FieldCodec(MroDispatch, Sealed):
 
     @overload
     @classmethod
-    def encode(cls, value: type[DeclaredFamily]) -> str: ...
+    def encode(cls, value: type[DeclaredFamily], annotation: object = None) -> str: ...
+
+    @overload
+    @classmethod
+    def encode(cls, value: JsonString, annotation: object = None) -> str: ...
+
+    @overload
+    @classmethod
+    def encode(cls, value: WireValue, annotation: object = None) -> JsonValue: ...
 
     @overload
     @classmethod

@@ -1009,46 +1009,41 @@ def test_choice_class_encode_and_typed_field_representation() -> None:
     assert _UpperTagWire.decode("ABC") == "abc"
 
 
+from pydantic import BaseModel
+from typing_extensions import Self
+
+from python_introspect.nominal.field_codec import (
+    EnvelopeSequence,
+    ExternalJsonShape,
+    JsonValue,
+    ProjectionSequence,
+    SchemaDefinitions,
+    WireValue,
+)
+
+
 def test_sequence_number_schemas_and_typed_wire_value() -> None:
-    from typing_extensions import Self
-
-    from python_introspect.nominal.field_codec import (
-        EnvelopeSequence,
-        JsonArray,
-        JsonValue,
-        ProjectionSequence,
-        WireValue,
-    )
-
     assert EnvelopeSequence.schema() == {"type": "integer", "minimum": 1}
     assert ProjectionSequence.schema() == {"type": "integer", "minimum": 0}
 
     @dataclass(frozen=True)
-    class _TaggedItems(JsonArray, WireValue[list[JsonValue]]):
-        items: tuple[str, ...]
+    class _TaggedItems(WireValue[list[JsonValue]]):
+        entries: tuple[str, ...]
 
         def to_wire(self) -> JsonValue:
-            return list(self.items)
+            return list(self.entries)
 
         @classmethod
         def from_wire(cls, data: list[JsonValue]) -> Self:
             return cls(tuple(str(x) for x in data))
 
-    sample = _TaggedItems(("a", "b"))
+    sample = _TaggedItems(("wire_entry_one", "wire_entry_two"))
     encoded = FieldCodec.encode(sample)
-    assert encoded == ["a", "b"]
+    assert encoded == ["wire_entry_one", "wire_entry_two"]
     assert FieldCodec.decode(_TaggedItems, encoded) == sample
 
 
 def test_nested_pydantic_external_json_shape_isolates_schema_definitions() -> None:
-    from pydantic import BaseModel
-
-    from python_introspect.nominal.field_codec import (
-        DeclaredRecord,
-        ExternalJsonShape,
-        SchemaDefinitions,
-    )
-
     @dataclass(frozen=True)
     class _SharedLeaf(DeclaredRecord):
         alpha: str
@@ -1068,5 +1063,5 @@ def test_nested_pydantic_external_json_shape_isolates_schema_definitions() -> No
 
     outer_schema = SchemaDefinitions.build(lambda: _PydanticEnvelope.model_json_schema())
     assert "properties" in outer_schema
-    defs = outer_schema.get("$defs")
-    assert isinstance(defs, dict) and len(defs) >= 1
+    assert "$defs" in outer_schema
+    assert outer_schema["$defs"] != {}
