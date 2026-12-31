@@ -93,7 +93,8 @@ from python_introspect.validation import (
 )
 
 if TYPE_CHECKING:
-    from pydantic import GetCoreSchemaHandler, GetJsonSchemaHandler
+    from pydantic import GetCoreSchemaHandler
+    from pydantic._internal._schema_generation_shared import GenerateJsonSchemaHandler
     from pydantic.json_schema import CoreRef, DefsRef
     from pydantic_core import CoreSchema
 else:
@@ -2699,7 +2700,7 @@ class ExternalJsonShape(FieldRepresentation[_RepT]):
 
     @classmethod
     def __get_pydantic_json_schema__(
-        cls, _core_schema: CoreSchema, handler: GetJsonSchemaHandler
+        cls, _core_schema: CoreSchema, handler: GenerateJsonSchemaHandler
     ) -> dict[str, JsonValue]:
         del _core_schema
         root, local_defs = SchemaDefinitions.build_isolated_parts(lambda: _build_value_schema(cls))
