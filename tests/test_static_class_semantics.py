@@ -9,6 +9,7 @@ from python_introspect import (
     DynamicMemberForm,
     DynamicRecordForm,
     ExplicitClassForm,
+    FieldMember,
     InconsistentC3MroError,
     LookupConflict,
     MethodMember,
@@ -329,3 +330,114 @@ if typing.TYPE_CHECKING:
     )
     assert bindings["Widget"] == "textual.widgets._base.Widget"
     assert bindings["Checkbox"] == "textual.widgets._checkbox.Checkbox"
+
+
+def _decl_named(decls: tuple[StaticClassDeclaration, ...], target: str) -> StaticClassDeclaration:
+    for item in decls:
+        if item.simple_name == target:
+            return item
+    raise KeyError(target)
+
+
+def test_factory_underscore_control_keywords_and_batch_specs() -> None:
+    """Verify v0.6.1 decoding of _frozen/_kw_only/_slots/_kind/_wrap/_ann/_doc, declare_records 2-tuples, declare_dataclass_members, declare_markers, and register_record."""
+    source = """
+from dataclasses import dataclass, field
+from metaclass_registry.declared_family import DeclaredFamily
+
+class WireRecord:
+    pass
+
+class BaseStage(DeclaredFamily, affix="Stage"):
+    pass
+
+@dataclass
+class BaseWithInitFalse:
+    tag: str = field(default="base", init=False)
+    required_no_def: int = field(metadata={"wire": "req"})
+
+@dataclass
+class ChildAfterInitFalse(BaseWithInitFalse):
+    child_pos: int
+
+ClrsRow, BigMathRow = declare_records(
+    __name__,
+    {
+        "ClrsRow": (
+            [("algo_name", "str", "''"), ("meta_req", "int", field(metadata={"w": 1}))],
+            {"_bases": (WireRecord,), "_kw_only": True, "_slots": True, "_doc": "CLRS row."},
+        ),
+        "BigMathRow": (
+            [("problem", "str")],
+            {
+                "_bases": (WireRecord,),
+                "label": lambda self: self.problem.strip(),
+                "from_wire": classmethod(lambda cls, raw: cls(raw)),
+            },
+        ),
+    },
+)
+
+AlphaStage, BetaStage = declare_dataclass_members(
+    BaseStage,
+    __name__,
+    {
+        "AlphaStage": {"_class_kw": {"declared_name": "'alpha'"}, "_ann": {"order": "int"}, "order": 1},
+        "BetaStage": {"_class_kw": {"declared_name": "'beta'"}, "_kw_only": True, "_ann": {"title": "str"}},
+    },
+)
+
+M1, M2 = declare_markers(__name__, ("M1", "M2"), _bases=(WireRecord,))
+
+@register_dataclass_member(BaseStage, "RunStage", "execute", _kind="classmethod", _slots=True)
+def RunStage(cls, ctx: object) -> int:
+    return 1
+
+@register_record("EvalReceipt", [("passed", "bool"), ("count", "int", 0)], "summary", _bases=(WireRecord,), _kw_only=True)
+def EvalReceipt(self) -> str:
+    return f"{self.passed}:{self.count}"
+"""
+    decls = extract_module_class_declarations(source, module_name="pkg.mod")
+    resolved = resolve_static_class_graph({d.qualname: d for d in decls})
+
+    assert resolved["pkg.mod.BaseWithInitFalse"].dataclass_field_order_error == ""
+    assert resolved["pkg.mod.ChildAfterInitFalse"].dataclass_field_order_error == ""
+
+    clrs = _decl_named(decls, "ClrsRow")
+    assert clrs.dataclass_policy.kw_only is True
+    assert clrs.dataclass_policy.slots is True
+    assert clrs.docstring == "CLRS row."
+    assert [m.name for m in clrs.members] == ["algo_name", "meta_req"]
+    clrs_m0, clrs_m1 = clrs.members
+    assert isinstance(clrs_m0, FieldMember) and clrs_m0.annotation == "str"
+    assert isinstance(clrs_m1, FieldMember) and clrs_m1.has_default is False
+
+    big = _decl_named(decls, "BigMathRow")
+    big_m = big.member_map()
+    assert isinstance(big_m["label"], MethodMember)
+    assert isinstance(big_m["from_wire"], MethodMember) and big_m["from_wire"].is_classmethod
+
+    alpha = _decl_named(decls, "AlphaStage")
+    assert alpha.dataclass_policy.is_dataclass is True
+    alpha_order = alpha.member_map()["order"]
+    assert isinstance(alpha_order, FieldMember) and alpha_order.has_default and alpha_order.default_expr == "1"
+
+    beta = _decl_named(decls, "BetaStage")
+    assert beta.dataclass_policy.kw_only is True
+    beta_title = beta.member_map()["title"]
+    assert isinstance(beta_title, FieldMember) and beta_title.is_kw_only
+    assert resolved["pkg.mod.BetaStage"].lookup_conflicts == ()
+
+    assert _decl_named(decls, "M1").base_exprs == ("WireRecord",)
+    assert _decl_named(decls, "M2").base_exprs == ("WireRecord",)
+
+    run_stage = _decl_named(decls, "RunStage")
+    assert run_stage.dataclass_policy.slots is True
+    assert [m.name for m in run_stage.members] == ["execute"]
+    assert isinstance(run_stage.members[0], MethodMember) and run_stage.members[0].is_classmethod
+
+    rec = _decl_named(decls, "EvalReceipt")
+    assert rec.base_exprs == ("WireRecord",)
+    assert rec.dataclass_policy.kw_only is True
+    assert [m.name for m in rec.members] == ["passed", "count", "summary"]
+    assert isinstance(rec.members[2], MethodMember)

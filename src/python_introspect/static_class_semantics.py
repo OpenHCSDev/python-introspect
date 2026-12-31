@@ -63,8 +63,35 @@ _DYNAMIC_BATCH_RECORD_CALLEES: frozenset[str] = frozenset({"declare_records"})
 _DYNAMIC_MEMBER_CALLEES: frozenset[str] = frozenset(
     {"declare_member", "declare_dataclass_member", "type", "new_class"}
 )
-_DYNAMIC_BATCH_MEMBER_CALLEES: frozenset[str] = frozenset({"declare_members"})
-_DECORATOR_MEMBER_CALLEES: frozenset[str] = frozenset({"register_member", "register_record"})
+_DYNAMIC_BATCH_MEMBER_CALLEES: frozenset[str] = frozenset(
+    {"declare_members", "declare_dataclass_members"}
+)
+_DYNAMIC_MARKER_CALLEES: frozenset[str] = frozenset(
+    {"declare_markers", "declare_empty_members"}
+)
+_DECORATOR_MEMBER_CALLEES: frozenset[str] = frozenset(
+    {"register_member", "register_dataclass_member", "register_record"}
+)
+_UNDERSCORE_DATACLASS_BOOL_KEYS: Mapping[str, str] = {
+    "_frozen": "frozen",
+    "_slots": "slots",
+    "_kw_only": "kw_only",
+    "_order": "order",
+    "_eq": "eq",
+    "_init": "init",
+}
+_DESCRIPTOR_WRAPPER_CALLEES: frozenset[str] = frozenset(
+    {"classmethod", "staticmethod", "property", "cached_property", "abstractmethod"}
+)
+_KIND_TO_DECORATORS: Mapping[str, tuple[str, ...]] = {
+    "classmethod": ("classmethod",),
+    "staticmethod": ("staticmethod",),
+    "property": ("property",),
+    "cached_property": ("cached_property",),
+    "abstractmethod": ("abstractmethod",),
+    "abstractclassmethod": ("classmethod", "abstractmethod"),
+    "abstractproperty": ("property", "abstractmethod"),
+}
 _TYPE_GUARD_SHORT_NAMES: frozenset[str] = frozenset({"TypeGuard", "TypeIs"})
 _PRIMITIVE_SLOTTED_BUILTINS: frozenset[str] = frozenset(
     {"bool", "bytes", "float", "int", "str", "tuple"}
@@ -252,20 +279,58 @@ class FieldMember(StaticMemberDeclaration):
     is_kw_only: bool = False
     is_classvar: bool = False
     is_initvar: bool = False
+    is_init: bool = True
+
+    @classmethod
+    def from_parsed(
+        cls,
+        *,
+        name: str,
+        lineno: int,
+        annotation: str = "object",
+        has_default: bool = False,
+        default_expr: str = "",
+        is_kw_only: bool = False,
+        is_init: bool = True,
+        digest_source: str = "",
+    ) -> FieldMember:
+        short_head = _short_symbol(annotation)
+        raw_digest = digest_source or (
+            f"{name}:{annotation}={default_expr}" if default_expr else f"{name}:{annotation}"
+        )
+        return cls(
+            name=name,
+            lineno=lineno,
+            body_digest=TextDigest.hex_of(raw_digest),
+            annotation=annotation,
+            has_default=has_default,
+            default_expr=default_expr,
+            is_kw_only=is_kw_only,
+            is_classvar=short_head == "ClassVar",
+            is_initvar=short_head == "InitVar",
+            is_init=is_init,
+        )
+
+    def _is_non_positional(self) -> bool:
+        if not self.is_init:
+            return True
+        return self.is_classvar or self.is_kw_only
 
     def update_positional_dataclass_fields(
         self,
         fields_out: dict[str, tuple[bool, str]],
         owner_sym: str,
     ) -> None:
-        if self.is_classvar or self.is_kw_only:
+        if self._is_non_positional():
             fields_out.pop(self.name, None)
             return
         fields_out[self.name] = (self.has_default, owner_sym)
 
     def emit_lines(self, out: list[str]) -> None:
-        if self.has_default:
+        if self.default_expr:
             out.append(f"    {self.name}: {self.annotation} = {self.default_expr}")
+        elif self.has_default:
+            out.append(f"    {self.name}: {self.annotation} = None")
         else:
             out.append(f"    {self.name}: {self.annotation}")
 
@@ -298,6 +363,43 @@ class MethodMember(StaticMemberDeclaration):
     accesses_instance_dict: bool = False
     has_init_subclass_effect: bool = False
     source_text: str = ""
+
+    @classmethod
+    def from_parsed(
+        cls,
+        *,
+        name: str,
+        lineno: int,
+        signature_text: str,
+        source_text: str,
+        decorators: tuple[str, ...],
+        decorator_short_names: set[str],
+        accesses_instance_dict: bool,
+        return_annotation: str = "",
+        is_async: bool = False,
+        handled_types: tuple[str, ...] = (),
+        has_init_subclass_effect: bool = False,
+    ) -> MethodMember:
+        return cls(
+            name=name,
+            lineno=lineno,
+            body_digest=TextDigest.hex_of(source_text),
+            signature_text=signature_text,
+            return_annotation=return_annotation,
+            decorators=decorators,
+            is_abstract="abstractmethod" in decorator_short_names,
+            is_classmethod="classmethod" in decorator_short_names or name == "__init_subclass__",
+            is_staticmethod="staticmethod" in decorator_short_names,
+            is_property="property" in decorator_short_names,
+            is_cached_property="cached_property" in decorator_short_names,
+            is_async=is_async,
+            is_type_guard=bool(return_annotation)
+            and _short_symbol(return_annotation) in _TYPE_GUARD_SHORT_NAMES,
+            handled_types=handled_types,
+            accesses_instance_dict=accesses_instance_dict,
+            has_init_subclass_effect=has_init_subclass_effect,
+            source_text=source_text,
+        )
 
     def is_abstract_item(self) -> bool:
         return self.is_abstract
@@ -359,6 +461,7 @@ class StaticClassDeclaration:
         class_keywords: tuple[tuple[str, str], ...] = (),
         dataclass_policy: DataclassPolicy = NON_DATACLASS_POLICY,
         members: tuple[StaticMemberDeclaration, ...] = (),
+        docstring: str = "",
     ) -> StaticClassDeclaration:
         """Construct a dynamic factory class declaration with consistent slot layout."""
         layout: SlotsLayout = (
@@ -377,6 +480,7 @@ class StaticClassDeclaration:
             dataclass_policy=dataclass_policy,
             slots_layout=layout,
             members=members,
+            docstring=docstring,
         )
 
     def member_map(self) -> dict[str, StaticMemberDeclaration]:
@@ -584,14 +688,16 @@ def _is_vars_receiver_call(node: ast.Call, receiver_name: str) -> bool:
 class _BodyInspector(MroDispatch):
     """Inspect method AST subtrees for ``self.__dict__`` or ``vars(self)`` reads/writes."""
 
-    def accesses_instance_dict(self, statements: Sequence[ast.stmt], receiver_name: str) -> bool:
+    def accesses_node_instance_dict(self, root: ast.AST, receiver_name: str) -> bool:
         found: list[bool] = []
-        for stmt in statements:
-            for child in ast.walk(stmt):
-                self.dispatch_sync(child, receiver_name, found)
-                if found:
-                    return True
+        for child in ast.walk(root):
+            self.dispatch_sync(child, receiver_name, found)
+            if found:
+                return True
         return False
+
+    def accesses_instance_dict(self, statements: Sequence[ast.stmt], receiver_name: str) -> bool:
+        return any(self.accesses_node_instance_dict(stmt, receiver_name) for stmt in statements)
 
     @handles(ast.Attribute)
     def _attr(self, node: ast.Attribute, receiver_name: str, found: list[bool]) -> object:
@@ -619,6 +725,129 @@ def _decode_bases_expr(expr: ast.expr) -> tuple[str, ...]:
     return (unparsed,)
 
 
+_DEFAULT_FIELD_KEYS: frozenset[str] = frozenset({"default", "default_factory"})
+
+
+class _FieldCallDecoder(MroDispatch):
+    """Extract ``(has_default, is_kw_only, is_init)`` from optional ``field(...)`` expressions."""
+
+    def decode(self, expr: object, default_kw_only: bool) -> tuple[bool, bool, bool]:
+        out: list[tuple[bool, bool, bool]] = []
+        self.dispatch_sync(expr, default_kw_only, out)
+        return out[0] if out else (False, default_kw_only, True)
+
+    @handles(ast.Call)
+    def _call(
+        self,
+        call: ast.Call,
+        default_kw_only: bool,
+        out: list[tuple[bool, bool, bool]],
+    ) -> object:
+        if _CALLEE.of(call.func) != "field":
+            out.append((True, default_kw_only, True))
+            return MroDispatch.DISCARD
+        kw_map = {kw.arg: kw.value for kw in call.keywords if kw.arg}
+        has_def = bool(call.args or (_DEFAULT_FIELD_KEYS & kw_map.keys()))
+        kw_o = _BOOL_CONST.of(kw_map["kw_only"], default_kw_only) if "kw_only" in kw_map else default_kw_only
+        is_in = _BOOL_CONST.of(kw_map["init"], True) if "init" in kw_map else True
+        out.append((has_def, kw_o, is_in))
+        return MroDispatch.DISCARD
+
+    @handles(ast.expr)
+    def _expr(
+        self,
+        expr: ast.expr,
+        default_kw_only: bool,
+        out: list[tuple[bool, bool, bool]],
+    ) -> object:
+        del expr
+        out.append((True, default_kw_only, True))
+        return MroDispatch.DISCARD
+
+
+_FIELD_CALL_DECODER = _FieldCallDecoder()
+
+
+class _IsDictNode(MroDispatch):
+    """Nominal predicate testing whether an AST expression is an ``ast.Dict``."""
+
+    def of(self, expr: object) -> bool:
+        out: list[bool] = []
+        self.dispatch_sync(expr, out)
+        return bool(out)
+
+    @handles(ast.Dict)
+    def _dict(self, node: ast.Dict, out: list[bool]) -> object:
+        del node
+        out.append(True)
+        return MroDispatch.DISCARD
+
+
+_IS_DICT_NODE = _IsDictNode()
+
+
+class _DynamicMethodValueDecoder(MroDispatch):
+    """Decode ``lambda`` and descriptor-wrapped ``lambda`` values into ``MethodMember``."""
+
+    def decode(self, name: str, expr: ast.expr, *, lineno: int) -> list[MethodMember]:
+        wrappers: list[str] = []
+        lambdas: list[ast.Lambda] = []
+        self.dispatch_sync(expr, wrappers, lambdas)
+        if not lambdas:
+            return []
+        lam = lambdas[0]
+        dec_tuple = tuple(wrappers)
+        dec_set = set(dec_tuple)
+        is_static = "staticmethod" in dec_set
+        args_text = ast.unparse(lam.args)
+        sig_line = f"def {name}({args_text})"
+        body_expr = ast.unparse(lam.body)
+        dec_lines = [f"@{d}" for d in dec_tuple]
+        source_text = "\n".join([*dec_lines, f"{sig_line}:", f"    return {body_expr}"])
+        receiver = lam.args.args[0].arg if lam.args.args else "self"
+        accesses_dict = (not is_static) and _BODY_INSPECTOR.accesses_node_instance_dict(
+            lam.body, receiver
+        )
+        return [
+            MethodMember.from_parsed(
+                name=name,
+                lineno=lineno,
+                signature_text=sig_line,
+                source_text=source_text,
+                decorators=dec_tuple,
+                decorator_short_names=dec_set,
+                accesses_instance_dict=accesses_dict,
+            )
+        ]
+
+    @handles(ast.Lambda)
+    def _on_lambda(
+        self,
+        node: ast.Lambda,
+        wrappers: list[str],
+        lambdas: list[ast.Lambda],
+    ) -> object:
+        del wrappers
+        lambdas.append(node)
+        return MroDispatch.DISCARD
+
+    @handles(ast.Call)
+    def _on_call(
+        self,
+        node: ast.Call,
+        wrappers: list[str],
+        lambdas: list[ast.Lambda],
+    ) -> object:
+        callee = _CALLEE.of(node.func)
+        if callee in _DESCRIPTOR_WRAPPER_CALLEES and len(node.args) == 1:
+            wrappers.append(callee)
+            self.dispatch_sync(node.args[0], wrappers, lambdas)
+        return MroDispatch.DISCARD
+
+
+_DYNAMIC_METHOD_DECODER = _DynamicMethodValueDecoder()
+
+
 def _decode_field_specs_expr(
     spec_expr: ast.expr,
     *,
@@ -632,33 +861,28 @@ def _decode_field_specs_expr(
             s_name = _STR_CONST.of(item)
             if s_name:
                 fields_out.append(
-                    FieldMember(
-                        name=s_name,
-                        lineno=lineno,
-                        body_digest=TextDigest.hex_of(f"{s_name}:object"),
-                        is_kw_only=kw_only,
-                    )
+                    FieldMember.from_parsed(name=s_name, lineno=lineno, is_kw_only=kw_only)
                 )
             continue
         f_name = _STR_CONST.of(parts[0])
         if not f_name:
             continue
-        ann = ast.unparse(parts[1]) if len(parts) >= 2 else "object"
-        has_def = len(parts) >= 3
-        def_expr = ast.unparse(parts[2]) if has_def else ""
-        digest_src = f"{f_name}:{ann}={def_expr}" if has_def else f"{f_name}:{ann}"
-        short_head = _short_symbol(ann)
+        ann = (_STR_CONST.of(parts[1]) or ast.unparse(parts[1])) if len(parts) >= 2 else "object"
+        has_third = len(parts) >= 3
+        def_expr = ast.unparse(parts[2]) if has_third else ""
+        if has_third:
+            has_def, field_kw_only, field_is_init = _FIELD_CALL_DECODER.decode(parts[2], kw_only)
+        else:
+            has_def, field_kw_only, field_is_init = (False, kw_only, True)
         fields_out.append(
-            FieldMember(
+            FieldMember.from_parsed(
                 name=f_name,
                 lineno=lineno,
-                body_digest=TextDigest.hex_of(digest_src),
                 annotation=ann,
                 has_default=has_def,
                 default_expr=def_expr,
-                is_kw_only=kw_only,
-                is_classvar=short_head == "ClassVar",
-                is_initvar=short_head == "InitVar",
+                is_kw_only=field_kw_only,
+                is_init=field_is_init,
             )
         )
     return tuple(fields_out)
@@ -671,9 +895,30 @@ class _SpecParseState:
     lineno: int
     bool_flags: dict[str, bool]
     bases: tuple[str, ...] = ()
+    has_explicit_bases: bool = False
     class_keywords: tuple[tuple[str, str], ...] = ()
+    docstring: str = ""
+    method_kind: str = ""
+    method_wrap: str = ""
+    annotations: dict[str, str] = field(default_factory=dict)
     raw_field_exprs: list[ast.expr] = field(default_factory=list)
     attributes: list[AttributeMember] = field(default_factory=list)
+    methods: list[MethodMember] = field(default_factory=list)
+
+    def record_member_value(self, key: str, val: ast.expr) -> None:
+        decoded_methods = _DYNAMIC_METHOD_DECODER.decode(key, val, lineno=self.lineno)
+        if decoded_methods:
+            self.methods.extend(decoded_methods)
+            return
+        unparsed = ast.unparse(val)
+        self.attributes.append(
+            AttributeMember(
+                name=key,
+                lineno=self.lineno,
+                body_digest=TextDigest.hex_of(f"{key}={unparsed}"),
+                value_expr=unparsed,
+            )
+        )
 
 
 class _SpecKeyRule(DeclaredFamily, affix="KeyRule"):
@@ -699,9 +944,10 @@ class _BasesKeyRule(_SpecKeyRule):
 
     def apply(self, state: _SpecParseState, key: str, value: ast.expr) -> None:
         del key
-        decoded = _decode_bases_expr(value)
-        if decoded:
-            state.bases = decoded
+        if ast.unparse(value) == "None":
+            return
+        state.has_explicit_bases = True
+        state.bases = _decode_bases_expr(value)
 
 
 class _ClassKwKeyRule(_SpecKeyRule):
@@ -720,8 +966,51 @@ class _FieldsKeyRule(_SpecKeyRule):
         state.raw_field_exprs.append(value)
 
 
+class _DocKeyRule(_SpecKeyRule):
+    handled_keys = frozenset({"_doc"})
+
+    def apply(self, state: _SpecParseState, key: str, value: ast.expr) -> None:
+        del key
+        doc = _STR_CONST.of(value)
+        if doc:
+            state.docstring = doc
+
+
+class _KindKeyRule(_SpecKeyRule):
+    handled_keys = frozenset({"_kind"})
+
+    def apply(self, state: _SpecParseState, key: str, value: ast.expr) -> None:
+        del key
+        state.method_kind = _STR_CONST.of(value)
+
+
+class _WrapKeyRule(_SpecKeyRule):
+    handled_keys = frozenset({"_wrap"})
+
+    def apply(self, state: _SpecParseState, key: str, value: ast.expr) -> None:
+        del key
+        unparsed = ast.unparse(value)
+        if unparsed != "None":
+            state.method_wrap = unparsed
+
+
+class _AnnKeyRule(_SpecKeyRule):
+    handled_keys = frozenset({"_ann"})
+
+    def apply(self, state: _SpecParseState, key: str, value: ast.expr) -> None:
+        del key
+        for ann_key, ann_val in _DICT_ENTRIES.of(value):
+            state.annotations[ann_key] = _STR_CONST.of(ann_val) or ast.unparse(ann_val)
+
+
 class _NamespaceKeyRule(_SpecKeyRule):
     handled_keys = frozenset({"namespace"})
+
+    def apply(self, state: _SpecParseState, key: str, value: ast.expr) -> None:
+        del key
+        for ns_key, ns_val in _DICT_ENTRIES.of(value):
+            if ns_key != "__slots__":
+                state.record_member_value(ns_key, ns_val)
 
 
 @dataclass(frozen=True, slots=True)
@@ -735,9 +1024,14 @@ class _DecodedSpecEntries:
     eq: bool
     init: bool
     bases: tuple[str, ...]
+    has_explicit_bases: bool
     class_keywords: tuple[tuple[str, str], ...]
+    docstring: str
+    method_kind: str
+    method_wrap: str
     keyword_fields: tuple[FieldMember, ...]
     attributes: tuple[AttributeMember, ...]
+    methods: tuple[MethodMember, ...]
 
     @classmethod
     def from_pairs(
@@ -755,26 +1049,43 @@ class _DecodedSpecEntries:
         flags["kw_only"] = default_kw_only
         state = _SpecParseState(lineno=lineno, bool_flags=flags, bases=shared_bases)
         for key, val in pairs:
-            if accept_bool_flags and key in state.bool_flags:
+            if key in _UNDERSCORE_DATACLASS_BOOL_KEYS:
+                flag_name = _UNDERSCORE_DATACLASS_BOOL_KEYS[key]
+                state.bool_flags[flag_name] = _BOOL_CONST.of(val, state.bool_flags[flag_name])
+            elif accept_bool_flags and key in state.bool_flags:
                 state.bool_flags[key] = _BOOL_CONST.of(val, state.bool_flags[key])
             elif key in _SpecKeyRule._BY_KEY:
                 _SpecKeyRule._BY_KEY[key].apply(state, key, val)
             else:
-                unparsed = ast.unparse(val)
-                state.attributes.append(
-                    AttributeMember(
-                        name=key,
+                state.record_member_value(key, val)
+        kw_only_final = state.bool_flags["kw_only"]
+        kw_fields_list: list[FieldMember] = []
+        if state.raw_field_exprs:
+            kw_fields_list.extend(
+                _decode_field_specs_expr(
+                    state.raw_field_exprs[-1], lineno=lineno, kw_only=kw_only_final
+                )
+            )
+        remaining_attrs = list(state.attributes)
+        if state.annotations:
+            attr_by_name = {a.name: a for a in remaining_attrs}
+            consumed_names: set[str] = set()
+            for ann_name, ann_type in state.annotations.items():
+                has_match = ann_name in attr_by_name
+                val_expr = attr_by_name[ann_name].value_expr if has_match else ""
+                if has_match:
+                    consumed_names.add(ann_name)
+                kw_fields_list.append(
+                    FieldMember.from_parsed(
+                        name=ann_name,
                         lineno=lineno,
-                        body_digest=TextDigest.hex_of(f"{key}={unparsed}"),
-                        value_expr=unparsed,
+                        annotation=ann_type,
+                        has_default=has_match,
+                        default_expr=val_expr,
+                        is_kw_only=kw_only_final,
                     )
                 )
-        kw_only_final = state.bool_flags["kw_only"]
-        kw_fields: tuple[FieldMember, ...] = ()
-        if state.raw_field_exprs:
-            kw_fields = _decode_field_specs_expr(
-                state.raw_field_exprs[-1], lineno=lineno, kw_only=kw_only_final
-            )
+            remaining_attrs = [a for a in remaining_attrs if a.name not in consumed_names]
         return cls(
             frozen=state.bool_flags["frozen"],
             slots=state.bool_flags["slots"],
@@ -783,9 +1094,14 @@ class _DecodedSpecEntries:
             eq=state.bool_flags["eq"],
             init=state.bool_flags["init"],
             bases=state.bases,
+            has_explicit_bases=state.has_explicit_bases,
             class_keywords=state.class_keywords,
-            keyword_fields=kw_fields,
-            attributes=tuple(state.attributes),
+            docstring=state.docstring,
+            method_kind=state.method_kind,
+            method_wrap=state.method_wrap,
+            keyword_fields=tuple(kw_fields_list),
+            attributes=tuple(remaining_attrs),
+            methods=tuple(state.methods),
         )
 
     @classmethod
@@ -807,27 +1123,63 @@ class _DecodedSpecEntries:
         shared_bases: tuple[str, ...],
         lineno: int,
         kw_only: bool,
+        default_frozen: bool = True,
     ) -> _DecodedSpecEntries:
-        pairs = _DICT_ENTRIES.of(entry_expr)
-        if not pairs:
+        seq_elts = _SEQ.of(entry_expr)
+        if len(seq_elts) == 2 and _IS_DICT_NODE.of(seq_elts[1]):
+            kw_decoded = cls.from_pairs(
+                _DICT_ENTRIES.of(seq_elts[1]),
+                lineno=lineno,
+                default_frozen=default_frozen,
+                default_kw_only=kw_only,
+                shared_bases=shared_bases,
+                accept_bool_flags=False,
+            )
+            spec_fields = _decode_field_specs_expr(
+                seq_elts[0], lineno=lineno, kw_only=kw_decoded.kw_only
+            )
             return cls(
-                frozen=True,
+                frozen=kw_decoded.frozen,
+                slots=kw_decoded.slots,
+                kw_only=kw_decoded.kw_only,
+                order=kw_decoded.order,
+                eq=kw_decoded.eq,
+                init=kw_decoded.init,
+                bases=kw_decoded.bases,
+                has_explicit_bases=kw_decoded.has_explicit_bases,
+                class_keywords=kw_decoded.class_keywords,
+                docstring=kw_decoded.docstring,
+                method_kind=kw_decoded.method_kind,
+                method_wrap=kw_decoded.method_wrap,
+                keyword_fields=(*spec_fields, *kw_decoded.keyword_fields),
+                attributes=kw_decoded.attributes,
+                methods=kw_decoded.methods,
+            )
+        pairs = _DICT_ENTRIES.of(entry_expr)
+        if not pairs and not _IS_DICT_NODE.of(entry_expr):
+            return cls(
+                frozen=default_frozen,
                 slots=False,
                 kw_only=kw_only,
                 order=False,
                 eq=True,
                 init=True,
                 bases=shared_bases,
+                has_explicit_bases=False,
                 class_keywords=(),
+                docstring="",
+                method_kind="",
+                method_wrap="",
                 keyword_fields=_decode_field_specs_expr(
                     entry_expr, lineno=lineno, kw_only=kw_only
                 ),
                 attributes=(),
+                methods=(),
             )
         return cls.from_pairs(
             pairs,
             lineno=lineno,
-            default_frozen=True,
+            default_frozen=default_frozen,
             default_kw_only=kw_only,
             shared_bases=shared_bases,
             accept_bool_flags=False,
@@ -842,8 +1194,11 @@ class _DecodedSpecEntries:
     ) -> tuple[FieldMember, ...]:
         """Decode positional field tuple at ``spec_index`` or fall back to ``fields=`` keyword."""
         if len(positional_args) > spec_index:
-            return _decode_field_specs_expr(
-                positional_args[spec_index], lineno=lineno, kw_only=self.kw_only
+            return (
+                *_decode_field_specs_expr(
+                    positional_args[spec_index], lineno=lineno, kw_only=self.kw_only
+                ),
+                *self.keyword_fields,
             )
         return self.keyword_fields
 
@@ -893,29 +1248,8 @@ class _HandlesDecoratorDecoder(MroDispatch):
         return MroDispatch.DISCARD
 
 
-class _FieldCallDecoder(MroDispatch):
-    """Extract ``kw_only=...`` from optional ``field(...)`` default expressions."""
-
-    def kw_only(self, expr: object, default: bool) -> bool:
-        if _CALLEE.of(expr) != "field":
-            return default
-        out: list[bool] = []
-        self.dispatch_sync(expr, default, out)
-        return out[0] if out else default
-
-    @handles(ast.Call)
-    def _call(self, call: ast.Call, default: bool, out: list[bool]) -> object:
-        for kw in call.keywords:
-            if kw.arg == "kw_only":
-                out.append(_BOOL_CONST.of(kw.value, default))
-                return MroDispatch.DISCARD
-        out.append(default)
-        return MroDispatch.DISCARD
-
-
 _DATACLASS_DECODER = _DataclassDecoratorDecoder()
 _HANDLES_DECODER = _HandlesDecoratorDecoder()
-_FIELD_CALL_DECODER = _FieldCallDecoder()
 
 
 def _is_noop_init_subclass(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -937,11 +1271,20 @@ def _build_method_member(
     is_async: bool,
     override_name: str = "",
     strip_decorators: bool = False,
+    method_kind: str = "",
+    method_wrap: str = "",
 ) -> MethodMember:
     effective_name = override_name if override_name else fn.name
     active_decorators = () if strip_decorators else tuple(fn.decorator_list)
-    dec_strings = tuple(ast.unparse(d) for d in active_decorators)
-    dec_short_names = {_CALLEE.of(d) for d in active_decorators}
+    extra_decs: list[str] = []
+    if method_wrap:
+        extra_decs.append(method_wrap)
+    extra_decs.extend(_KIND_TO_DECORATORS.get(method_kind, ()))
+    dec_strings = (*extra_decs, *(ast.unparse(d) for d in active_decorators))
+    dec_short_names = {
+        *(_short_symbol(d.split("(", 1)[0]) for d in extra_decs),
+        *(_CALLEE.of(d) for d in active_decorators),
+    }
     is_staticmethod = "staticmethod" in dec_short_names
     return_ann = _UNPARSE.of(fn.returns)
     receiver_name = fn.args.args[0].arg if fn.args.args else "self"
@@ -951,29 +1294,29 @@ def _build_method_member(
     prefix = "async def" if is_async else "def"
     ret_suffix = f" -> {return_ann}" if return_ann else ""
     sig_line = f"{prefix} {effective_name}({ast.unparse(fn.args)}){ret_suffix}"
-    if strip_decorators or override_name:
-        body_src = "\n".join(f"    {line}" for stmt in fn.body for line in ast.unparse(stmt).splitlines())
-        source_text = f"{sig_line}:\n{body_src}" if body_src else f"{sig_line}:\n    pass"
+    needs_synthesis = bool(override_name or extra_decs)
+    if strip_decorators or needs_synthesis:
+        dec_prefix = "\n".join(f"@{d}" for d in dec_strings)
+        body_src = "\n".join(
+            f"    {line}" for stmt in fn.body for line in ast.unparse(stmt).splitlines()
+        )
+        fn_block = f"{sig_line}:\n{body_src}" if body_src else f"{sig_line}:\n    pass"
+        source_text = f"{dec_prefix}\n{fn_block}" if dec_prefix else fn_block
     else:
         source_text = ast.unparse(fn)
-    return MethodMember(
+    return MethodMember.from_parsed(
         name=effective_name,
         lineno=fn.lineno,
-        body_digest=TextDigest.hex_of(source_text),
         signature_text=sig_line,
-        return_annotation=return_ann,
-        decorators=dec_strings,
-        is_abstract="abstractmethod" in dec_short_names,
-        is_classmethod="classmethod" in dec_short_names or effective_name == "__init_subclass__",
-        is_staticmethod=is_staticmethod,
-        is_property="property" in dec_short_names,
-        is_cached_property="cached_property" in dec_short_names,
-        is_async=is_async,
-        is_type_guard=bool(return_ann) and _short_symbol(return_ann) in _TYPE_GUARD_SHORT_NAMES,
-        handled_types=_HANDLES_DECODER.extract(active_decorators),
-        accesses_instance_dict=accesses_dict,
-        has_init_subclass_effect=effective_name == "__init_subclass__" and not _is_noop_init_subclass(fn),
         source_text=source_text,
+        decorators=dec_strings,
+        decorator_short_names=dec_short_names,
+        accesses_instance_dict=accesses_dict,
+        return_annotation=return_ann,
+        is_async=is_async,
+        handled_types=_HANDLES_DECODER.extract(active_decorators),
+        has_init_subclass_effect=effective_name == "__init_subclass__"
+        and not _is_noop_init_subclass(fn),
     )
 
 
@@ -1053,19 +1396,19 @@ class _ClassBodyScanner(MroDispatch):
             kw_only_state[0] = True
             return MroDispatch.DISCARD
         default_expr = _UNPARSE.of(stmt.value)
-        has_default = bool(default_expr)
-        is_field_kw_only = _FIELD_CALL_DECODER.kw_only(stmt.value, kw_only_state[0])
+        has_default, is_field_kw_only, is_field_init = _FIELD_CALL_DECODER.decode(
+            stmt.value, kw_only_state[0]
+        )
         members.append(
-            FieldMember(
+            FieldMember.from_parsed(
                 name=name,
                 lineno=stmt.lineno,
-                body_digest=TextDigest.hex_of(ast.unparse(stmt)),
                 annotation=ann_text,
                 has_default=has_default,
                 default_expr=default_expr,
                 is_kw_only=is_field_kw_only,
-                is_classvar=short_head == "ClassVar",
-                is_initvar=short_head == "InitVar",
+                is_init=is_field_init,
+                digest_source=ast.unparse(stmt),
             )
         )
         return MroDispatch.DISCARD
@@ -1219,7 +1562,11 @@ class _FactoryCallScanner(MroDispatch):
             )
         elif callee in _DYNAMIC_BATCH_MEMBER_CALLEES:
             self._decode_batch_members(
-                call, lineno, end_lineno, col_offset, module_name, found
+                callee, call, lineno, end_lineno, col_offset, module_name, found
+            )
+        elif callee in _DYNAMIC_MARKER_CALLEES:
+            self._decode_markers(
+                callee, call, lineno, end_lineno, col_offset, module_name, found
             )
         return MroDispatch.DISCARD
 
@@ -1265,7 +1612,8 @@ class _FactoryCallScanner(MroDispatch):
                 base_exprs=decoded.bases,
                 class_keywords=decoded.class_keywords,
                 dataclass_policy=decoded.to_dataclass_options(),
-                members=(*field_members, *decoded.attributes),
+                members=(*field_members, *decoded.attributes, *decoded.methods),
+                docstring=decoded.docstring,
             )
         )
 
@@ -1287,16 +1635,10 @@ class _FactoryCallScanner(MroDispatch):
             if not name:
                 return
             ns_entries = _DICT_ENTRIES.of(call.args[2]) if len(call.args) >= 3 else ()
-            ns_members = tuple(
-                AttributeMember(
-                    name=k,
-                    lineno=lineno,
-                    body_digest=TextDigest.hex_of(f"{k}={ast.unparse(v)}"),
-                    value_expr=ast.unparse(v),
-                )
-                for k, v in ns_entries
-                if k != "__slots__"
-            )
+            ns_state = _SpecParseState(lineno=lineno, bool_flags=dict(_DATACLASS_BOOL_DEFAULTS))
+            for k, v in ns_entries:
+                if k != "__slots__":
+                    ns_state.record_member_value(k, v)
             found.append(
                 StaticClassDeclaration.dynamic(
                     module_name=module_name,
@@ -1306,7 +1648,7 @@ class _FactoryCallScanner(MroDispatch):
                     end_lineno=end_lineno,
                     col_offset=col_offset,
                     base_exprs=_decode_bases_expr(call.args[1]),
-                    members=ns_members,
+                    members=(*ns_state.attributes, *ns_state.methods),
                 )
             )
             return
@@ -1320,7 +1662,7 @@ class _FactoryCallScanner(MroDispatch):
         decoded = _DecodedSpecEntries.from_keywords(
             call.keywords, lineno=lineno, default_frozen=is_dc
         )
-        bases = decoded.bases if decoded.bases else (ast.unparse(call.args[0]),)
+        bases = decoded.bases if decoded.has_explicit_bases else (ast.unparse(call.args[0]),)
         field_members = (
             decoded.select_fields(call.args, 3, lineno=lineno)
             if is_dc
@@ -1338,7 +1680,8 @@ class _FactoryCallScanner(MroDispatch):
                 base_exprs=bases,
                 class_keywords=decoded.class_keywords,
                 dataclass_policy=policy,
-                members=(*field_members, *decoded.attributes),
+                members=(*field_members, *decoded.attributes, *decoded.methods),
+                docstring=decoded.docstring,
             )
         )
 
@@ -1362,10 +1705,13 @@ class _FactoryCallScanner(MroDispatch):
             spec_dict = call.args[2]
         else:
             return
-        dc_opts = decoded.to_dataclass_options()
         for cls_name, entry_expr in _DICT_ENTRIES.of(spec_dict):
             entry = _DecodedSpecEntries.from_batch_entry(
-                entry_expr, shared_bases=shared_bases, lineno=lineno, kw_only=decoded.kw_only
+                entry_expr,
+                shared_bases=shared_bases,
+                lineno=lineno,
+                kw_only=decoded.kw_only,
+                default_frozen=decoded.frozen,
             )
             found.append(
                 StaticClassDeclaration.dynamic(
@@ -1377,13 +1723,15 @@ class _FactoryCallScanner(MroDispatch):
                     col_offset=col_offset,
                     base_exprs=entry.bases,
                     class_keywords=entry.class_keywords,
-                    dataclass_policy=dc_opts,
-                    members=(*entry.keyword_fields, *entry.attributes),
+                    dataclass_policy=entry.to_dataclass_options(),
+                    members=(*entry.keyword_fields, *entry.attributes, *entry.methods),
+                    docstring=entry.docstring,
                 )
             )
 
     def _decode_batch_members(
         self,
+        callee: str,
         call: ast.Call,
         lineno: int,
         end_lineno: int,
@@ -1393,11 +1741,17 @@ class _FactoryCallScanner(MroDispatch):
     ) -> None:
         if len(call.args) < 3:
             return
+        is_dc = callee == "declare_dataclass_members"
         shared_bases = (ast.unparse(call.args[0]),)
         for cls_name, entry_expr in _DICT_ENTRIES.of(call.args[2]):
             entry = _DecodedSpecEntries.from_batch_entry(
-                entry_expr, shared_bases=shared_bases, lineno=lineno, kw_only=False
+                entry_expr,
+                shared_bases=shared_bases,
+                lineno=lineno,
+                kw_only=False,
+                default_frozen=is_dc,
             )
+            policy: DataclassPolicy = entry.to_dataclass_options() if is_dc else NON_DATACLASS_POLICY
             found.append(
                 StaticClassDeclaration.dynamic(
                     module_name=module_name,
@@ -1408,13 +1762,55 @@ class _FactoryCallScanner(MroDispatch):
                     col_offset=col_offset,
                     base_exprs=entry.bases,
                     class_keywords=entry.class_keywords,
-                    members=entry.attributes,
+                    dataclass_policy=policy,
+                    members=(*entry.keyword_fields, *entry.attributes, *entry.methods),
+                    docstring=entry.docstring,
                 )
             )
 
+    def _decode_markers(
+        self,
+        callee: str,
+        call: ast.Call,
+        lineno: int,
+        end_lineno: int,
+        col_offset: int,
+        module_name: str,
+        found: list[StaticClassDeclaration],
+    ) -> None:
+        decoded = _DecodedSpecEntries.from_keywords(
+            call.keywords, lineno=lineno, default_frozen=False
+        )
+        if callee == "declare_empty_members":
+            if len(call.args) < 3:
+                return
+            default_bases: tuple[str, ...] = (ast.unparse(call.args[0]),)
+            names_expr = call.args[2]
+        else:
+            if len(call.args) < 2:
+                return
+            default_bases = ()
+            names_expr = call.args[1]
+        bases = decoded.bases if decoded.has_explicit_bases else default_bases
+        for item in _SEQ.of(names_expr):
+            cls_name = _STR_CONST.of(item)
+            if cls_name:
+                found.append(
+                    StaticClassDeclaration.dynamic(
+                        module_name=module_name,
+                        simple_name=cls_name,
+                        form=DynamicMemberForm,
+                        lineno=lineno,
+                        end_lineno=end_lineno,
+                        col_offset=col_offset,
+                        base_exprs=bases,
+                        class_keywords=decoded.class_keywords,
+                    )
+                )
+
 
 class _RegisterDecoratorScanner(MroDispatch):
-    """Decode ``@register_member`` and ``@register_record`` function decorators."""
+    """Decode ``@register_member``, ``@register_dataclass_member``, and ``@register_record``."""
 
     def scan_function(
         self,
@@ -1441,24 +1837,46 @@ class _RegisterDecoratorScanner(MroDispatch):
         if callee not in _DECORATOR_MEMBER_CALLEES or len(call.args) < 2:
             return MroDispatch.DISCARD
         is_record = callee == "register_record"
+        is_dc = is_record or callee == "register_dataclass_member"
         decoded = _DecodedSpecEntries.from_keywords(
-            call.keywords, lineno=fn.lineno, default_frozen=is_record
+            call.keywords, lineno=fn.lineno, default_frozen=is_dc
         )
-        bases = decoded.bases if decoded.bases else (ast.unparse(call.args[0]),)
-        cls_name = _STR_CONST.of(call.args[1]) or fn.name
-        method_name = (
-            (_STR_CONST.of(call.args[2]) or "__call__")
-            if (not is_record and len(call.args) >= 3)
-            else "__call__"
-        )
-        field_members = (
-            decoded.select_fields(call.args, 2, lineno=fn.lineno) if is_record else ()
-        )
+        arg0_str = _STR_CONST.of(call.args[0])
+        if is_record and arg0_str:
+            cls_name = arg0_str
+            bases = decoded.bases
+            field_members = _decode_field_specs_expr(
+                call.args[1], lineno=fn.lineno, kw_only=decoded.kw_only
+            )
+            method_name = (
+                (_STR_CONST.of(call.args[2]) or "__call__")
+                if len(call.args) >= 3
+                else "__call__"
+            )
+        else:
+            bases = decoded.bases if decoded.has_explicit_bases else (ast.unparse(call.args[0]),)
+            cls_name = _STR_CONST.of(call.args[1]) or fn.name
+            if is_record:
+                field_members = decoded.select_fields(call.args, 2, lineno=fn.lineno)
+                method_name = (
+                    (_STR_CONST.of(call.args[3]) or "__call__")
+                    if len(call.args) >= 4
+                    else "__call__"
+                )
+            else:
+                field_members = decoded.keyword_fields
+                method_name = (
+                    (_STR_CONST.of(call.args[2]) or "__call__")
+                    if len(call.args) >= 3
+                    else "__call__"
+                )
         method_member = _build_method_member(
             fn,
             is_async=is_async,
             override_name=method_name,
             strip_decorators=True,
+            method_kind=decoded.method_kind,
+            method_wrap=decoded.method_wrap,
         )
         found.append(
             StaticClassDeclaration.dynamic(
@@ -1471,9 +1889,10 @@ class _RegisterDecoratorScanner(MroDispatch):
                 base_exprs=bases,
                 class_keywords=decoded.class_keywords,
                 dataclass_policy=(
-                    decoded.to_dataclass_options() if is_record else NON_DATACLASS_POLICY
+                    decoded.to_dataclass_options() if is_dc else NON_DATACLASS_POLICY
                 ),
-                members=(*field_members, *decoded.attributes, method_member),
+                members=(*field_members, *decoded.attributes, *decoded.methods, method_member),
+                docstring=decoded.docstring,
             )
         )
         return MroDispatch.DISCARD
