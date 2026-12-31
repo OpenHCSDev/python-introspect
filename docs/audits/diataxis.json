@@ -73,7 +73,7 @@
       {
         "path": "pyproject.toml",
         "role": "Package extras, pytest settings, and release-ops configuration.",
-        "sha256": "c5b0605e09c6f33174bf00e890ae6259d5407f91bc9ae49397930e5a02944338"
+        "sha256": "5410315fa5fa3555984ca02d80e45b47df21a86e3a54a2b5ca491fadc9e831c0"
       }
     ],
     "diataxis": "how-to",
