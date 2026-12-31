@@ -12,6 +12,7 @@ import operator
 import os
 import re
 import sys
+from types import ModuleType
 import types
 from abc import ABC, abstractmethod
 from base64 import b64decode, b64encode
@@ -293,42 +294,62 @@ def _declared_family_class_args(args: tuple[object, ...]) -> tuple[type[Declared
     return _nominal_candidates(_is_family_class, args[0]) if args else ()
 
 
-def _pydantic_base_models() -> tuple[type, ...]:
-    if not NullPresence.holds_value(sys.modules.get("pydantic")):
-        return ()
-    from pydantic import BaseModel
+_LoadedResultT = TypeVar("_LoadedResultT")
 
-    return _nominal_candidates(_is_type, BaseModel)
+
+def _with_loaded_module(
+    module_name: str,
+    reader: Callable[[ModuleType], _LoadedResultT],
+    default: _LoadedResultT,
+) -> _LoadedResultT:
+    if module_name not in sys.modules:
+        return default
+    loaded = sys.modules[module_name]
+    if not NullPresence.holds_value(loaded):
+        return default
+    return reader(loaded)
+
+
+def _pydantic_base_models() -> tuple[type, ...]:
+    return _with_loaded_module(
+        "pydantic",
+        lambda mod: _nominal_candidates(_is_type, mod.BaseModel),
+        (),
+    )
 
 
 def _register_pydantic_json_value(
     by_annotation: dict[object, type[ValueDecoder[object]]],
 ) -> None:
-    if not NullPresence.holds_value(sys.modules.get("pydantic")):
-        return
-    from pydantic import JsonValue as PydanticJsonValue
-
-    by_annotation.setdefault(PydanticJsonValue, _UndeclaredDecoder)
+    _with_loaded_module(
+        "pydantic",
+        lambda mod: by_annotation.setdefault(mod.JsonValue, _UndeclaredDecoder),
+        None,
+    )
 
 
 def _is_json_value_alias(candidate: object) -> bool:
     if candidate is JsonValue:
         return True
-    if not NullPresence.holds_value(sys.modules.get("pydantic")):
-        return False
-    from pydantic import JsonValue as PydanticJsonValue
+    return _with_loaded_module(
+        "pydantic",
+        lambda mod: candidate is mod.JsonValue,
+        False,
+    )
 
-    return candidate is PydanticJsonValue
+
+def _unbox_numpy_scalar(numpy_module: ModuleType, value: object) -> object:
+    if isinstance(value, numpy_module.generic):
+        return value.item()
+    return value
 
 
 def _unbox_numpy_value(value: object) -> object:
-    if not NullPresence.holds_value(sys.modules.get("numpy")):
-        return value
-    import numpy as np
-
-    if isinstance(value, np.generic):
-        return value.item()
-    return value
+    return _with_loaded_module(
+        "numpy",
+        lambda mod: _unbox_numpy_scalar(mod, value),
+        value,
+    )
 
 
 @dataclass
@@ -2916,7 +2937,7 @@ class OmittedWireValue:
         handler: GetCoreSchemaHandler,
     ) -> CoreSchema:
         del source_type, handler
-        from pydantic_core import core_schema
+        core_schema = sys.modules["pydantic_core"].core_schema
 
         return core_schema.is_instance_schema(cls)
 
@@ -3444,7 +3465,7 @@ class NominalText(PresentMember, str):
     def __get_pydantic_core_schema__(
         cls, _source: object, _handler: GetCoreSchemaHandler
     ) -> CoreSchema:
-        from pydantic_core import core_schema
+        core_schema = sys.modules["pydantic_core"].core_schema
 
         return core_schema.no_info_plain_validator_function(
             partial(FieldCodec.decode, cls),

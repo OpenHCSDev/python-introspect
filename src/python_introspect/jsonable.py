@@ -249,7 +249,7 @@ class JsonDecodable(ABC):
         Any JSON value by default; a type narrows it to publish its shape.
         """
 
-        from pydantic_core import core_schema
+        core_schema = sys.modules["pydantic_core"].core_schema
 
         return core_schema.any_schema()
 
@@ -257,7 +257,7 @@ class JsonDecodable(ABC):
     def __get_pydantic_core_schema__(cls, source_type, handler):
         """Let pydantic read and write this type through its own JSON spelling."""
 
-        from pydantic_core import core_schema
+        core_schema = sys.modules["pydantic_core"].core_schema
 
         def decode(value: object):
             if isinstance(value, cls):
@@ -471,7 +471,7 @@ class RegisteredClassChoices(AnnotationChoices):
     def __get_pydantic_core_schema__(self, source_type, handler):
         """Let pydantic accept a member or its registry key and emit the key."""
 
-        from pydantic_core import core_schema
+        core_schema = sys.modules["pydantic_core"].core_schema
 
         def member(value: object) -> type:
             if isinstance(value, type):
