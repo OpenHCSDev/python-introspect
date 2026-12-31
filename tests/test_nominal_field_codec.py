@@ -977,3 +977,36 @@ def test_v053_opaque_union_and_record_member_fits_wire() -> None:
     expected_env = IntListEnvelope((1, 2, 3), tag="batch")
     envelope_wire = FieldCodec.encode(expected_env)
     assert FieldCodec.decode(outcome_union, envelope_wire) == expected_env
+
+
+from python_introspect.nominal import DeclaredChoice, FieldRepresentation
+
+
+class _SampleDecision(DeclaredChoice):
+    pass
+
+
+class _ApproveDecision(_SampleDecision):
+    pass
+
+
+class _UpperTagWire(FieldRepresentation[str]):
+    @classmethod
+    def encode(cls, value: str) -> object:
+        return value.upper()
+
+    @classmethod
+    def decode(cls, value: object) -> str:
+        return str(value).lower()
+
+    @classmethod
+    def schema(cls) -> dict[str, JsonValue]:
+        return {"type": "string"}
+
+
+def test_choice_class_encode_and_typed_field_representation() -> None:
+    encoded_choice: str = FieldCodec.encode(_ApproveDecision)
+    assert isinstance(encoded_choice, str)
+    assert FieldCodec.decode(type[_SampleDecision], encoded_choice) is _ApproveDecision
+    assert _UpperTagWire.encode("abc") == "ABC"
+    assert _UpperTagWire.decode("ABC") == "abc"
