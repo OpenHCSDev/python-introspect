@@ -935,9 +935,13 @@ def _build_method_member(
     fn: ast.FunctionDef | ast.AsyncFunctionDef,
     *,
     is_async: bool,
+    override_name: str = "",
+    strip_decorators: bool = False,
 ) -> MethodMember:
-    dec_strings = tuple(ast.unparse(d) for d in fn.decorator_list)
-    dec_short_names = {_CALLEE.of(d) for d in fn.decorator_list}
+    effective_name = override_name if override_name else fn.name
+    active_decorators = () if strip_decorators else tuple(fn.decorator_list)
+    dec_strings = tuple(ast.unparse(d) for d in active_decorators)
+    dec_short_names = {_CALLEE.of(d) for d in active_decorators}
     is_staticmethod = "staticmethod" in dec_short_names
     return_ann = _UNPARSE.of(fn.returns)
     receiver_name = fn.args.args[0].arg if fn.args.args else "self"
@@ -946,24 +950,29 @@ def _build_method_member(
     )
     prefix = "async def" if is_async else "def"
     ret_suffix = f" -> {return_ann}" if return_ann else ""
-    source_text = ast.unparse(fn)
+    sig_line = f"{prefix} {effective_name}({ast.unparse(fn.args)}){ret_suffix}"
+    if strip_decorators or override_name:
+        body_src = "\n".join(f"    {line}" for stmt in fn.body for line in ast.unparse(stmt).splitlines())
+        source_text = f"{sig_line}:\n{body_src}" if body_src else f"{sig_line}:\n    pass"
+    else:
+        source_text = ast.unparse(fn)
     return MethodMember(
-        name=fn.name,
+        name=effective_name,
         lineno=fn.lineno,
         body_digest=TextDigest.hex_of(source_text),
-        signature_text=f"{prefix} {fn.name}({ast.unparse(fn.args)}){ret_suffix}",
+        signature_text=sig_line,
         return_annotation=return_ann,
         decorators=dec_strings,
         is_abstract="abstractmethod" in dec_short_names,
-        is_classmethod="classmethod" in dec_short_names or fn.name == "__init_subclass__",
+        is_classmethod="classmethod" in dec_short_names or effective_name == "__init_subclass__",
         is_staticmethod=is_staticmethod,
         is_property="property" in dec_short_names,
         is_cached_property="cached_property" in dec_short_names,
         is_async=is_async,
         is_type_guard=bool(return_ann) and _short_symbol(return_ann) in _TYPE_GUARD_SHORT_NAMES,
-        handled_types=_HANDLES_DECODER.extract(fn.decorator_list),
+        handled_types=_HANDLES_DECODER.extract(active_decorators),
         accesses_instance_dict=accesses_dict,
-        has_init_subclass_effect=fn.name == "__init_subclass__" and not _is_noop_init_subclass(fn),
+        has_init_subclass_effect=effective_name == "__init_subclass__" and not _is_noop_init_subclass(fn),
         source_text=source_text,
     )
 
@@ -1445,17 +1454,12 @@ class _RegisterDecoratorScanner(MroDispatch):
         field_members = (
             decoded.select_fields(call.args, 2, lineno=fn.lineno) if is_record else ()
         )
-        renamed_fn = ast.FunctionDef(
-            name=method_name,
-            args=fn.args,
-            body=fn.body,
-            decorator_list=[],
-            returns=fn.returns,
-            lineno=fn.lineno,
-            col_offset=fn.col_offset,
+        method_member = _build_method_member(
+            fn,
+            is_async=is_async,
+            override_name=method_name,
+            strip_decorators=True,
         )
-        ast.fix_missing_locations(renamed_fn)
-        method_member = _build_method_member(renamed_fn, is_async=is_async)
         found.append(
             StaticClassDeclaration.dynamic(
                 module_name=module_name,
