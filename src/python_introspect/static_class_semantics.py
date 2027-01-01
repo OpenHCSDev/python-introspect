@@ -2136,6 +2136,8 @@ def extract_module_import_bindings(
 def compute_c3_mro(
     target: str,
     parents_of: Mapping[str, Sequence[str]],
+    *,
+    opaque_externals: frozenset[str] | set[str] = frozenset(),
 ) -> tuple[str, ...]:
     """Compute exact CPython C3 method-resolution order for ``target``."""
     memo: dict[str, tuple[str, ...]] = {}
@@ -2169,10 +2171,27 @@ def compute_c3_mro(
                     chosen = candidate
                     break
             if not chosen:
-                visiting.remove(symbol)
-                raise InconsistentC3MroError(
-                    f"Cannot create a consistent C3 method resolution order for {symbol!r}"
+                ext_syms = {
+                    item
+                    for seq in non_empty
+                    for item in seq
+                    if item in opaque_externals
+                }
+                if len(ext_syms) < 2:
+                    visiting.remove(symbol)
+                    raise InconsistentC3MroError(
+                        f"Cannot create a consistent C3 method resolution order for {symbol!r}"
+                    )
+                chosen = next(
+                    (seq[0] for seq in non_empty if seq[0] != "object" and seq[0] not in ext_syms),
+                    next((seq[0] for seq in non_empty if seq[0] != "object"), "object"),
                 )
+                if chosen not in merged:
+                    merged.append(chosen)
+                for seq in non_empty:
+                    while chosen in seq:
+                        seq.remove(chosen)
+                continue
             merged.append(chosen)
             for seq in non_empty:
                 if seq[0] == chosen:
@@ -2326,8 +2345,15 @@ def resolve_static_class_graph(
             if _short_symbol(b_expr) != "Generic"
         )
 
+    opaque_externals = frozenset(
+        base_q
+        for bases in parents_of.values()
+        for base_q in bases
+        if base_q != "object" and base_q not in declarations
+    )
     mros: dict[str, tuple[str, ...]] = {
-        qual: compute_c3_mro(qual, parents_of) for qual in declarations
+        qual: compute_c3_mro(qual, parents_of, opaque_externals=opaque_externals)
+        for qual in declarations
     }
 
     uses_abc: dict[str, bool] = {}
