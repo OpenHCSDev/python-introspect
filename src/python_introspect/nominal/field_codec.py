@@ -32,6 +32,7 @@ from datetime import datetime
 from enum import Enum, EnumMeta, IntFlag
 from functools import cache, cached_property, partial, reduce
 from pathlib import Path
+from typing_extensions import TypeVar as _ExtTypeVar
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -114,7 +115,7 @@ _DescT = TypeVar("_DescT", bound="ValueDescription")
 V = TypeVar("V")
 _DirT_co = TypeVar("_DirT_co", covariant=True)
 _RepT = TypeVar("_RepT")
-_WireT = TypeVar("_WireT")
+_WireT = _ExtTypeVar("_WireT", default=JsonValue)
 _ValT_co = TypeVar("_ValT_co", covariant=True)
 D = TypeVar("D")
 K = TypeVar("K")
@@ -2595,7 +2596,7 @@ class StrWireStructure(FieldRepresentation[_RepT]):
         return compile_decoder(str)
 
 
-class ExternalWireValue(ExternalField, WireValue):
+class ExternalWireValue(ExternalField, WireValue[JsonValue]):
     """An external field whose decoding delegates directly to ``from_wire``."""
 
     __slots__ = ()
@@ -2725,11 +2726,11 @@ class ExternalJsonShape(FieldRepresentation[_RepT]):
         return _SchemaNodeResolver.resolve_record(root, {}, remapped)
 
 
-class SingleValueEncoding(WireValue):
+class SingleValueEncoding(WireValue[JsonValue]):
     """Encode one declared field as the whole wire value."""
 
     @classmethod
-    def encode(cls, value: object) -> object:
+    def encode(cls, value: Never) -> object:
         if not isinstance(value, WiredValue):
             raise TypeError(f"Expected WiredValue, got {value.__class__.__name__}")
         return value.to_wire()
@@ -2766,7 +2767,7 @@ class SingleFieldValue(ExternalJsonShape[object], SingleValueEncoding):
         return cls(**{entry.name: FieldCodec.decode_document(entry.annotation, data)})  # type: ignore[call-arg]
 
     @classmethod
-    def schema(cls) -> Mapping[str, JsonSchemaValue]:
+    def schema(cls) -> dict[str, JsonValue]:
         return FieldCodec.value_schema(cls.wire_field().annotation)
 
     @classmethod
@@ -2774,7 +2775,7 @@ class SingleFieldValue(ExternalJsonShape[object], SingleValueEncoding):
         return compile_decoder(cls.wire_field().annotation).argument_options(argument)
 
 
-class DeclaredWireType(ExternalJsonShape[object], WireValue):
+class DeclaredWireType(ExternalJsonShape[object], WireValue[JsonValue]):
     """A member whose whole wire value is one declared JSON type, converted by its own
     from_wire and to_wire."""
 
@@ -2786,11 +2787,11 @@ class DeclaredWireType(ExternalJsonShape[object], WireValue):
         return compile_decoder(cls.wire_type)
 
     @classmethod
-    def schema(cls) -> Mapping[str, JsonSchemaValue]:
+    def schema(cls) -> dict[str, JsonValue]:
         return FieldCodec.value_schema(cls.wire_type)
 
 
-class MemberUnion(ExternalJsonShape[object], WireValue):
+class MemberUnion(ExternalJsonShape[object], WireValue[JsonValue]):
     """A wire value that is whichever of its members it holds; the decoder, its decoding and
     its schema all derive from that member set."""
 
@@ -2824,11 +2825,11 @@ class MemberUnion(ExternalJsonShape[object], WireValue):
         return decoded
 
     @classmethod
-    def schema(cls) -> Mapping[str, JsonSchemaValue]:
+    def schema(cls) -> dict[str, JsonValue]:
         return FieldCodec.value_schema(cls.union_decoder().target)
 
 
-class DeclaredError(ExternalJsonShape[object], WireValue, Exception):
+class DeclaredError(ExternalJsonShape[object], WireValue[JsonValue], Exception):
     __slots__ = ()
     wire_type: ClassVar[object] = tuple[str]
 
@@ -2838,7 +2839,7 @@ class DeclaredError(ExternalJsonShape[object], WireValue, Exception):
         return compile_decoder(cls.wire_type)
 
     @classmethod
-    def schema(cls) -> Mapping[str, JsonSchemaValue]:
+    def schema(cls) -> dict[str, JsonValue]:
         return FieldCodec.value_schema(cls.wire_type)
 
     @classmethod
@@ -2955,7 +2956,7 @@ class NullMember(AcceptsNull[object], ExternalField, ExternalJsonShape[object], 
         return cls()
 
     @classmethod
-    def schema(cls) -> Mapping[str, JsonSchemaValue]:
+    def schema(cls) -> dict[str, JsonValue]:
         return FieldCodec.value_schema(type(None))
 
 
@@ -3083,7 +3084,7 @@ class RecordMember(ExternalJsonShape, RecordWireValue):
         return FieldCodec.decode_record(cls, data)
 
     @classmethod
-    def schema(cls) -> Mapping[str, JsonSchemaValue]:
+    def schema(cls) -> dict[str, JsonValue]:
         return FieldCodec.record_schema(cls)
 
 
@@ -3271,7 +3272,7 @@ class TaggedRecordMember(RecordMember):
     """A record member whose wire shape retains its declared family selector."""
 
     @classmethod
-    def schema(cls) -> Mapping[str, JsonSchemaValue]:
+    def schema(cls) -> dict[str, JsonValue]:
         """Describe the nominal family shape, including its selector."""
         return StructuralRepresentation.schema_for(cls)
 
@@ -3403,7 +3404,7 @@ class JsonShapeFamily(AcceptsNull[object], ExternalJsonShape[object], SingleValu
         return compile_decoder(Union[owned])  # type: ignore[valid-type]
 
     @classmethod
-    def schema(cls) -> Mapping[str, JsonSchemaValue]:
+    def schema(cls) -> dict[str, JsonValue]:
         alternatives = [
             FieldCodec.value_schema(annotation) for _, annotation in cls._family_owners().values()
         ]
@@ -3437,7 +3438,7 @@ class TextRepresentation(StrWireStructure[_RepT]):
         return cls
 
     @classmethod
-    def schema(cls) -> Mapping[str, JsonSchemaValue]:
+    def schema(cls) -> dict[str, JsonValue]:
         form = cls.text_form()
         return {"type": "string", "description": f"{form.__module__}.{form.__qualname__} text"}
 
@@ -3486,7 +3487,7 @@ class SpelledText(TextRepresentation[str], ValidatedScalar):
         return f"^(?:{cls.spelling.pattern})$"
 
     @classmethod
-    def schema(cls) -> Mapping[str, JsonSchemaValue]:
+    def schema(cls) -> dict[str, JsonValue]:
         return {"type": "string", "pattern": cls.anchored()}
 
 
@@ -3650,7 +3651,7 @@ class SequenceNumber(ValidatedScalar):
         return position
 
     @classmethod
-    def schema(cls) -> Mapping[str, JsonSchemaValue]:
+    def schema(cls) -> dict[str, JsonValue]:
         return {"type": "integer", "minimum": cls.minimum}
 
 
@@ -4849,7 +4850,7 @@ class _BytesDecoder(_ScalarDecoder[bytes, type[bytes]], JsonString):
         return b64encode(raw).decode("ascii")
 
     @classmethod
-    def schema(cls) -> Mapping[str, JsonSchemaValue]:
+    def schema(cls) -> dict[str, JsonValue]:
         return {**super().schema(), "contentEncoding": "base64"}
 
 
@@ -5041,7 +5042,7 @@ class _JsonValueRepresentation(FieldRepresentation[JsonValue]):
             raise TypeError("Expected a JSON value with string keys and finite numbers") from error
 
     @classmethod
-    def schema(cls) -> Mapping[str, JsonSchemaValue]:
+    def schema(cls) -> dict[str, JsonValue]:
         return {}
 
 
