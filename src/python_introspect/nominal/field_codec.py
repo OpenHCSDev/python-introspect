@@ -1570,7 +1570,7 @@ class InlineFieldPlan(DeclaredFieldPlan):
     def _inlined_type_for(cls, annotation: object) -> type:
         declared, representation = FieldCodec.representation(annotation)
         if representation.inlined_wire_type():
-            return representation.inlined_wire_record()
+            return representation.wire_record()
         if not _is_type(declared):
             raise TypeError(f"Expected an inlined record class, got {declared!r}")
         return declared
@@ -2456,9 +2456,14 @@ class FieldRepresentation(MroDispatch, ABC, JsonSchemaOwner, Generic[_RepT]):
         return False
 
     @classmethod
-    def inlined_wire_record(cls) -> type:
+    def wire_record(cls) -> type:
         """Return the inline wire record type when ``inlined_wire_type()`` holds."""
         raise TypeError(f"{cls.__name__} declares no inline wire record")
+
+    @classmethod
+    def inlined_wire_record(cls) -> type:
+        """Return ``cls.wire_record()``."""
+        return cls.wire_record()
 
     @classmethod
     def project_record_value(

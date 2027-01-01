@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib
 import os
 import pickle
 import sys
@@ -11,11 +12,12 @@ import time
 from collections import Counter, defaultdict, deque
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .static_class_semantics import (
     FieldMember,
+    InconsistentC3MroError,
     MethodMember,
     StaticClassDeclaration,
     StaticMemberDeclaration,
@@ -23,12 +25,13 @@ from .static_class_semantics import (
     extract_module_class_declarations,
     extract_module_import_bindings,
     resolve_static_class_graph,
+    verify_class_quotient_soundness,
 )
 
 if sys.version_info >= (3, 11):
     import tomllib
 else:
-    import tomli as tomllib
+    import tomli as tomllib  # type: ignore[import-not-found]
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,9 +89,9 @@ class StratumSpec:
         best_len = -1
         for spec in strata:
             for prefix in spec.modules:
-                if (
-                    dotted_module == prefix or dotted_module.startswith(f"{prefix}.")
-                ) and len(prefix) > best_len:
+                if (dotted_module == prefix or dotted_module.startswith(f"{prefix}.")) and len(
+                    prefix
+                ) > best_len:
                     best = spec
                     best_len = len(prefix)
         return best
@@ -108,88 +111,325 @@ class StrataPolicy:
         return StratumSpec.find_stratum(self.strata, dotted_module)
 
 
-_CACHE_SCHEMA_VERSION = "python-introspect-pg-v1"
+_CACHE_SCHEMA_VERSION = "python-introspect-pg-v2"
+
+
+def default_program_graph_cache_dir() -> Path:
+    """Return the shared XDG/home cache directory for ProgramGraph shards and tools."""
+    xdg_raw = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(xdg_raw).expanduser() if xdg_raw else (Path.home() / ".cache")
+    return (base / "nominal-refactor-advisor").resolve()
+
 
 _EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
     {
-        ".git", ".hg", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".venv",
-        "__pycache__", "_build", "build", "dist", "node_modules", "site-packages", "venv",
+        ".git",
+        ".hg",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
+        ".venv",
+        "__pycache__",
+        "_build",
+        "build",
+        "dist",
+        "node_modules",
+        "site-packages",
+        "venv",
     }
 )
 _EXCEPTION_ROOT_SHORT_NAMES: frozenset[str] = frozenset(
     {
-        "ArithmeticError", "AssertionError", "AttributeError", "BaseException", "EOFError",
-        "Exception", "ImportError", "KeyError", "LookupError", "NotImplementedError",
-        "OSError", "RuntimeError", "TypeError", "ValueError",
+        "ArithmeticError",
+        "AssertionError",
+        "AttributeError",
+        "BaseException",
+        "EOFError",
+        "Exception",
+        "ImportError",
+        "KeyError",
+        "LookupError",
+        "NotImplementedError",
+        "OSError",
+        "RuntimeError",
+        "TypeError",
+        "ValueError",
     }
 )
 _PASSIVE_ANCESTOR_SHORT_NAMES: frozenset[str] = frozenset(
     {
-        "ABC", "ABCMeta", "AutoRegisterMeta", "DeclaredFamily", "Enum", "FamilyMember",
-        "FamilyMeta", "Generic", "IntEnum", "MroDispatch", "Protocol", "ServesDeclaration",
-        "StrEnum", "bytes", "dict", "float", "frozenset", "int", "list", "object", "set",
-        "str", "tuple",
+        "ABC",
+        "ABCMeta",
+        "AutoRegisterMeta",
+        "DeclaredFamily",
+        "Enum",
+        "FamilyMember",
+        "FamilyMeta",
+        "Generic",
+        "IntEnum",
+        "MroDispatch",
+        "Protocol",
+        "ServesDeclaration",
+        "StrEnum",
+        "bytes",
+        "dict",
+        "float",
+        "frozenset",
+        "int",
+        "list",
+        "object",
+        "set",
+        "str",
+        "tuple",
     }
 )
 _GENERIC_ROOT_PARENTS: frozenset[str] = frozenset(
     {
-        "", "ABC", "abc.ABC", "AutoRegisterMeta", "DeclaredFamily", "builtins.object",
-        "metaclass_registry.AutoRegisterMeta", "metaclass_registry.declared_family.DeclaredFamily",
+        "",
+        "ABC",
+        "abc.ABC",
+        "AutoRegisterMeta",
+        "DeclaredFamily",
+        "builtins.object",
+        "metaclass_registry.AutoRegisterMeta",
+        "metaclass_registry.declared_family.DeclaredFamily",
         "object",
     }
 )
 _BROAD_EXCEPTION_NAMES: frozenset[str] = frozenset({"BaseException", "Exception"})
 _TRIVIAL_METHOD_BODIES: frozenset[str] = frozenset({"pass", "...", "return", "return None"})
 _DUNDER_SKIP_FACTORING: frozenset[str] = frozenset(
-    {"__slots__", "__doc__", "__module__", "__qualname__", "__annotations__"}
+    {
+        "__annotations__",
+        "__doc__",
+        "__init__",
+        "__init_subclass__",
+        "__module__",
+        "__new__",
+        "__post_init__",
+        "__qualname__",
+        "__slots__",
+    }
 )
 _CONTAINER_MUTATOR_METHODS: frozenset[str] = frozenset(
-    {"add", "append", "clear", "discard", "extend", "insert", "pop", "remove", "setdefault", "update"}
+    {
+        "add",
+        "append",
+        "clear",
+        "discard",
+        "extend",
+        "insert",
+        "pop",
+        "remove",
+        "setdefault",
+        "update",
+    }
 )
 _DYNAMIC_BASE_ARG0_CALLEES: frozenset[str] = frozenset(
     {
-        "declare_dataclass_member", "declare_dataclass_members", "declare_empty_members",
-        "declare_member", "declare_members", "register_dataclass_member", "register_member",
+        "declare_dataclass_member",
+        "declare_dataclass_members",
+        "declare_empty_members",
+        "declare_member",
+        "declare_members",
+        "register_dataclass_member",
+        "register_member",
     }
 )
 _BUILTIN_OR_META_ATTRS: frozenset[str] = frozenset(
     {
-        "__annotations__", "__bases__", "__call__", "__class__", "__dataclass_fields__",
-        "__dict__", "__doc__", "__eq__", "__format__", "__hash__", "__init__",
-        "__init_subclass__", "__match_args__", "__module__", "__mro__", "__name__", "__ne__",
-        "__new__", "__post_init__", "__qualname__", "__registry_config__", "__registry_key__",
-        "__repr__", "__sizeof__", "__slots__", "__str__", "__subclasshook__", "DISCARD",
-        "dispatch_async", "dispatch_sync", "get_registered", "members", "members_with",
-        "registered_classes", "registered_keys", "resolve_registered",
+        "__annotations__",
+        "__bases__",
+        "__call__",
+        "__class__",
+        "__dataclass_fields__",
+        "__declared_name__",
+        "__dict__",
+        "__doc__",
+        "__eq__",
+        "__family_root__",
+        "__format__",
+        "__hash__",
+        "__init__",
+        "__init_subclass__",
+        "__match_args__",
+        "__module__",
+        "__mro__",
+        "__name__",
+        "__ne__",
+        "__new__",
+        "__post_init__",
+        "__qualname__",
+        "__registry__",
+        "__registry_config__",
+        "__registry_key__",
+        "__repr__",
+        "__sizeof__",
+        "__slots__",
+        "__str__",
+        "__subclasshook__",
+        "_REGISTRY",
+        "DISCARD",
+        "all_registered",
+        "by_key",
+        "create",
+        "declared_name",
+        "dispatch",
+        "dispatch_async",
+        "dispatch_for",
+        "dispatch_mro",
+        "dispatch_sync",
+        "get",
+        "get_registered",
+        "items",
+        "keys",
+        "lookup_mro",
+        "all_members",
+        "choices",
+        "iter_members",
+        "member_named",
+        "members",
+        "members_with",
+        "names",
+        "mro",
+        "registered_classes",
+        "registered_keys",
+        "registry",
+        "resolve",
+        "resolve_registered",
+        "values",
+    }
+)
+_REGISTRY_QUERY_ATTRS: frozenset[str] = frozenset(
+    {
+        "__registry__",
+        "_LAWS",
+        "_OPERATIONS",
+        "_REGISTRY",
+        "_VERBS",
+        "all_registered",
+        "by_key",
+        "create",
+        "get_registered",
+        "members",
+        "members_with",
+        "registered_classes",
+        "registered_keys",
+        "registered_laws",
+        "registered_operations",
+        "registered_verbs",
+        "registry",
+        "resolve",
+        "resolve_registered",
+    }
+)
+_SAFE_EXTERNAL_MRO_MODULES: frozenset[str] = frozenset(
+    {
+        "abc",
+        "argparse",
+        "ast",
+        "builtins",
+        "collections.abc",
+        "contextlib",
+        "dataclasses",
+        "enum",
+        "http.server",
+        "io",
+        "logging",
+        "metaclass_registry",
+        "metaclass_registry.declared_family",
+        "pathlib",
+        "pycodify",
+        "python_introspect",
+        "socketserver",
+        "typing",
+        "unittest",
     }
 )
 _ALLOWED_CLOSED_EXTERNAL_ANCESTORS: frozenset[str] = frozenset(
     {
-        "ABC", "abc.ABC", "AutoRegisterMeta", "DeclaredFamily", "MroDispatch",
-        "metaclass_registry.AutoRegisterMeta", "metaclass_registry.MroDispatch",
-        "metaclass_registry.declared_family.DeclaredFamily", "object",
+        "ABC",
+        "abc.ABC",
+        "AutoRegisterMeta",
+        "DeclaredFamily",
+        "FamilyMember",
+        "FamilyMeta",
+        "Generic",
+        "MroDispatch",
+        "ServesDeclaration",
+        "builtins.object",
+        "metaclass_registry.AutoRegisterMeta",
+        "metaclass_registry.MroDispatch",
+        "metaclass_registry.declared_family.DeclaredFamily",
+        "object",
+        "typing.Generic",
     }
+)
+_CLOSED_EXTERNAL_SHORT_NAMES: frozenset[str] = frozenset(
+    {
+        "ABC",
+        "AutoRegisterMeta",
+        "DeclaredFamily",
+        "FamilyMember",
+        "FamilyMeta",
+        "Generic",
+        "MroDispatch",
+        "ServesDeclaration",
+        "object",
+    }
+)
+_NON_DOMAIN_CLASS_KEYWORDS: frozenset[str] = frozenset(
+    {"abstract", "declared_name", "metaclass", "register"}
 )
 _CUDA_SINK_CALLEES: frozenset[str] = frozenset(
     {"cpu", "cuda", "empty_cache", "item", "numpy", "pin_memory", "synchronize"}
 )
 _DISK_SINK_CALLEES: frozenset[str] = frozenset(
     {
-        "mkdir", "open", "read_bytes", "read_text", "rename", "replace",
-        "rmtree", "touch", "unlink", "write_bytes", "write_text",
+        "mkdir",
+        "open",
+        "read_bytes",
+        "read_text",
+        "rename",
+        "replace",
+        "rmtree",
+        "touch",
+        "unlink",
+        "write_bytes",
+        "write_text",
     }
 )
 _DISK_QUALIFIED_PREFIXES: tuple[str, ...] = (
-    "json.dump", "json.load", "os.remove", "os.unlink", "pickle.dump", "pickle.load",
-    "shutil.copy", "shutil.move", "shutil.rmtree", "sqlite3.connect", "tarfile.open",
-    "torch.load", "torch.save", "zipfile.ZipFile",
+    "json.dump",
+    "json.load",
+    "os.remove",
+    "os.unlink",
+    "pickle.dump",
+    "pickle.load",
+    "shutil.copy",
+    "shutil.move",
+    "shutil.rmtree",
+    "sqlite3.connect",
+    "tarfile.open",
+    "torch.load",
+    "torch.save",
+    "zipfile.ZipFile",
 )
 _PROC_QUALIFIED_PREFIXES: tuple[str, ...] = (
-    "os.popen", "os.system", "subprocess.Popen", "subprocess.call",
-    "subprocess.check_call", "subprocess.check_output", "subprocess.run",
+    "os.popen",
+    "os.system",
+    "subprocess.Popen",
+    "subprocess.call",
+    "subprocess.check_call",
+    "subprocess.check_output",
+    "subprocess.run",
 )
 _NET_QUALIFIED_PREFIXES: tuple[str, ...] = (
-    "httpx.", "requests.", "socket.create_connection", "urllib.request.urlopen",
+    "httpx.",
+    "requests.",
+    "socket.create_connection",
+    "urllib.request.urlopen",
 )
 
 
@@ -295,7 +535,11 @@ def is_zero_arg_constant_method(member: MethodMember) -> bool:
     only = stmts[0]
     if isinstance(only, ast.Pass):
         return True
-    if isinstance(only, ast.Expr) and isinstance(only.value, ast.Constant) and only.value.value is Ellipsis:
+    if (
+        isinstance(only, ast.Expr)
+        and isinstance(only.value, ast.Constant)
+        and only.value.value is Ellipsis
+    ):
         return True
     if isinstance(only, ast.Return):
         return _is_constant_literal_expr(only.value)
@@ -313,7 +557,11 @@ def _detect_forwarding_method(
         for i, s in enumerate(fn.body)
         if not (i == 0 and ast.unparse(s).strip().startswith(("'", '"')))
     ]
-    if len(stmts) != 1 or not isinstance(stmts[0], (ast.Return, ast.Expr)) or stmts[0].value is None:
+    if (
+        len(stmts) != 1
+        or not isinstance(stmts[0], (ast.Return, ast.Expr))
+        or stmts[0].value is None
+    ):
         return ()
     val = stmts[0].value
     if not isinstance(val, ast.Call) or not isinstance(val.func, ast.Attribute):
@@ -341,7 +589,9 @@ def _detect_forwarding_method(
         len(parts) == 2
         and parts[0] == receiver
         and not parts[1].startswith("__")
-        and (outer.attr == fn.name or (forwards_all and outer.attr not in _CONTAINER_MUTATOR_METHODS))
+        and (
+            outer.attr == fn.name or (forwards_all and outer.attr not in _CONTAINER_MUTATOR_METHODS)
+        )
     ):
         return (
             AstPatternSite(
@@ -355,6 +605,98 @@ def _detect_forwarding_method(
             ),
         )
     return ()
+
+
+def _detect_getter_setter_slop(
+    class_qualname: str,
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> tuple[AstPatternSite, ...]:
+    """Paper 1 Prop. 4.22: detect trivial Java-style ``get_x`` / ``set_x`` wrapper methods."""
+    if isinstance(fn, ast.AsyncFunctionDef) or fn.decorator_list:
+        return ()
+    if fn.args.vararg or fn.args.kwarg or fn.args.kwonlyargs or fn.args.defaults:
+        return ()
+    pos = [a.arg for a in (*fn.args.posonlyargs, *fn.args.args)]
+    if not pos or pos[0] != "self":
+        return ()
+    stmts = [
+        st
+        for idx, st in enumerate(fn.body)
+        if not (
+            idx == 0
+            and isinstance(st, ast.Expr)
+            and isinstance(st.value, ast.Constant)
+            and isinstance(st.value.value, str)
+        )
+    ]
+    if len(stmts) != 1:
+        return ()
+    only = stmts[0]
+    if fn.name.startswith("get_") and len(fn.name) > 4 and len(pos) == 1:
+        stem = fn.name[4:].lstrip("_")
+        if (
+            stem
+            and isinstance(only, ast.Return)
+            and isinstance(only.value, ast.Attribute)
+            and isinstance(only.value.value, ast.Name)
+            and only.value.value.id == "self"
+            and only.value.attr.lstrip("_") == stem
+        ):
+            return (
+                AstPatternSite(
+                    kind="getter_setter_slop",
+                    lineno=fn.lineno,
+                    end_lineno=fn.end_lineno or fn.lineno,
+                    owner_symbol=class_qualname,
+                    primary_name=fn.name,
+                    secondary_name=only.value.attr,
+                    related_symbols=("getter",),
+                ),
+            )
+    elif fn.name.startswith("set_") and len(fn.name) > 4 and len(pos) == 2:
+        stem = fn.name[4:].lstrip("_")
+        param = pos[1]
+        if (
+            stem
+            and isinstance(only, ast.Assign)
+            and len(only.targets) == 1
+            and isinstance(only.targets[0], ast.Attribute)
+            and isinstance(only.targets[0].value, ast.Name)
+            and only.targets[0].value.id == "self"
+            and only.targets[0].attr.lstrip("_") == stem
+            and isinstance(only.value, ast.Name)
+            and only.value.id == param
+        ):
+            return (
+                AstPatternSite(
+                    kind="getter_setter_slop",
+                    lineno=fn.lineno,
+                    end_lineno=fn.end_lineno or fn.lineno,
+                    owner_symbol=class_qualname,
+                    primary_name=fn.name,
+                    secondary_name=only.targets[0].attr,
+                    related_symbols=("setter",),
+                ),
+            )
+    return ()
+
+
+def _init_subclass_performs_registration(member: MethodMember) -> bool:
+    """Return False when ``__init_subclass__`` is validation-only and never mutates a registry."""
+    try:
+        tree = ast.parse(member.source_text)
+    except SyntaxError:
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
+            return True
+        if isinstance(node, ast.Call):
+            callee = _short_callee_of(node.func)
+            if callee in ("add", "append", "setdefault", "update") or "register" in callee.lower():
+                return True
+            if callee == "setattr" and len(node.args) >= 3:
+                return True
+    return False
 
 
 def _audit_broad_handler(handler: ast.ExceptHandler) -> tuple[AstPatternSite, ...]:
@@ -430,9 +772,7 @@ def _audit_deferred_callback_collisions(
                 d_attr = _extract_loop_drained_self_dict(sub.iter)
                 if not d_attr:
                     continue
-                target_vars = {
-                    n.id for n in ast.walk(sub.target) if isinstance(n, ast.Name)
-                }
+                target_vars = {n.id for n in ast.walk(sub.target) if isinstance(n, ast.Name)}
                 invokes_cb = any(
                     isinstance(c, ast.Call)
                     and isinstance(c.func, ast.Name)
@@ -544,7 +884,11 @@ def _audit_deferred_callback_collisions(
                             and isinstance(st_t.slice, ast.Constant)
                             and isinstance(st_t.slice.value, (str, int))
                         ):
-                            loop_pair = (st_t.value.attr, repr(st_t.slice.value), inner.lineno)
+                            loop_pair = (
+                                st_t.value.attr,
+                                repr(st_t.slice.value),
+                                inner.lineno,
+                            )
                     elif (
                         isinstance(inner, ast.Call)
                         and isinstance(inner.func, ast.Attribute)
@@ -559,7 +903,9 @@ def _audit_deferred_callback_collisions(
                                 if kw.arg == k_pname:
                                     k_expr = kw.value
                                     break
-                        if isinstance(k_expr, ast.Constant) and isinstance(k_expr.value, (str, int)):
+                        if isinstance(k_expr, ast.Constant) and isinstance(
+                            k_expr.value, (str, int)
+                        ):
                             loop_pair = (d_attr, repr(k_expr.value), inner.lineno)
                     if loop_pair is not None:
                         sites.append(
@@ -607,9 +953,29 @@ def _single_nominal_annotation(ann_node: ast.expr | None) -> str:
         head = raw.split("[", 1)[0].strip()
         short_head = _short_name(head)
     if short_head in (
-        "Any", "Callable", "ClassVar", "Final", "Iterable", "Iterator", "Literal", "Mapping",
-        "Optional", "Protocol", "Sequence", "Union", "bool", "bytes", "dict", "float",
-        "frozenset", "int", "list", "object", "set", "str", "tuple",
+        "Any",
+        "Callable",
+        "ClassVar",
+        "Final",
+        "Iterable",
+        "Iterator",
+        "Literal",
+        "Mapping",
+        "Optional",
+        "Protocol",
+        "Sequence",
+        "Union",
+        "bool",
+        "bytes",
+        "dict",
+        "float",
+        "frozenset",
+        "int",
+        "list",
+        "object",
+        "set",
+        "str",
+        "tuple",
     ):
         return ""
     return head if short_head[:1].isupper() else ""
@@ -794,6 +1160,7 @@ class ParsedModule:
     nominal_admissions: frozenset[str]
     type_switches: tuple[TypeSwitchSite, ...]
     pattern_sites: tuple[AstPatternSite, ...]
+    type_test_uses: Mapping[str, tuple[int, ...]] = field(default_factory=dict)
 
     def sites_of_kind(self, kind: str) -> tuple[AstPatternSite, ...]:
         return tuple(s for s in self.pattern_sites if s.kind == kind)
@@ -808,6 +1175,7 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
         self.name_uses: dict[str, list[int]] = defaultdict(list)
         self.non_base_name_uses: dict[str, list[int]] = defaultdict(list)
         self.type_annotation_uses: dict[str, list[int]] = defaultdict(list)
+        self.type_test_uses: dict[str, list[int]] = defaultdict(list)
         self.qualified_uses: dict[str, list[int]] = defaultdict(list)
         self.non_base_qualified_uses: dict[str, list[int]] = defaultdict(list)
         self.symbol_use_owners: dict[str, set[str]] = defaultdict(set)
@@ -834,6 +1202,7 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
         self._top_assign_lhs: str = ""
         self._base_expr_depth: int = 0
         self._annotation_depth: int = 0
+        self._type_test_depth: int = 0
         self._direct_callee_or_attr_head: set[int] = set()
         self._type_checking_depth: int = 0
         self._loop_depth: int = 0
@@ -988,7 +1357,10 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
                     for t in _extract_type_exprs(arg):
                         self.nominal_admissions.add(t)
 
-        for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
+        for default in (
+            *node.args.defaults,
+            *(d for d in node.args.kw_defaults if d is not None),
+        ):
             self.visit(default)
 
         local_types: dict[str, str] = {}
@@ -1017,6 +1389,7 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
         if is_method:
             self._class_stack.pop()
             self.pattern_sites.extend(_detect_forwarding_method(self._class_stack[-1], node))
+            self.pattern_sites.extend(_detect_getter_setter_slop(self._class_stack[-1], node))
         else:
             self._func_qual_stack.pop()
 
@@ -1114,7 +1487,9 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
         self._check_top_side_table_or_all([node.target], node.value, node.lineno, node.end_lineno)
         top_lhs = (
             node.target.id
-            if (not self._class_stack and not self._func_stack and isinstance(node.target, ast.Name))
+            if (
+                not self._class_stack and not self._func_stack and isinstance(node.target, ast.Name)
+            )
             else ""
         )
         if top_lhs and isinstance(node.value, ast.Call):
@@ -1215,11 +1590,7 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
                     )
 
     def visit_Constant(self, node: ast.Constant) -> None:
-        if (
-            self._annotation_depth > 0
-            and isinstance(node.value, str)
-            and node.value.strip()
-        ):
+        if self._annotation_depth > 0 and isinstance(node.value, str) and node.value.strip():
             try:
                 parsed_ann = ast.parse(node.value, mode="eval").body
             except SyntaxError:
@@ -1242,20 +1613,19 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
             self.symbol_use_owners[node.id].add(self._current_owner_tag())
         if self._annotation_depth > 0:
             self.type_annotation_uses[node.id].append(node.lineno)
-        elif (
-            self._base_expr_depth == 0
-            and node.id[:1].isupper()
-            and id(node) not in self._direct_callee_or_attr_head
-        ):
-            self.pattern_sites.append(
-                AstPatternSite(
-                    kind="bare_value_ref",
-                    lineno=node.lineno,
-                    end_lineno=node.lineno,
-                    owner_symbol=self._current_enclosing_symbol(),
-                    primary_name=node.id,
+        elif self._base_expr_depth == 0:
+            if self._type_test_depth > 0:
+                self.type_test_uses[node.id].append(node.lineno)
+            elif node.id[:1].isupper() and id(node) not in self._direct_callee_or_attr_head:
+                self.pattern_sites.append(
+                    AstPatternSite(
+                        kind="bare_value_ref",
+                        lineno=node.lineno,
+                        end_lineno=node.lineno,
+                        owner_symbol=self._current_enclosing_symbol(),
+                        primary_name=node.id,
+                    )
                 )
-            )
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         is_write = isinstance(node.ctx, (ast.Store, ast.Del))
@@ -1273,20 +1643,19 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
                 self.symbol_use_owners[unparsed_full].add(self._current_owner_tag())
             if self._annotation_depth > 0:
                 self.type_annotation_uses[unparsed_full].append(node.lineno)
-            elif (
-                self._base_expr_depth == 0
-                and node.attr[:1].isupper()
-                and id(node) not in self._direct_callee_or_attr_head
-            ):
-                self.pattern_sites.append(
-                    AstPatternSite(
-                        kind="bare_value_ref",
-                        lineno=node.lineno,
-                        end_lineno=node.lineno,
-                        owner_symbol=self._current_enclosing_symbol(),
-                        primary_name=unparsed_full,
+            elif self._base_expr_depth == 0:
+                if self._type_test_depth > 0:
+                    self.type_test_uses[unparsed_full].append(node.lineno)
+                elif node.attr[:1].isupper() and id(node) not in self._direct_callee_or_attr_head:
+                    self.pattern_sites.append(
+                        AstPatternSite(
+                            kind="bare_value_ref",
+                            lineno=node.lineno,
+                            end_lineno=node.lineno,
+                            owner_symbol=self._current_enclosing_symbol(),
+                            primary_name=unparsed_full,
+                        )
                     )
-                )
         elif node.attr[:1].isupper() and not is_write:
             self.name_uses[node.attr].append(node.lineno)
             if self._base_expr_depth == 0:
@@ -1294,6 +1663,8 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
                 self.symbol_use_owners[node.attr].add(self._current_owner_tag())
             if self._annotation_depth > 0:
                 self.type_annotation_uses[node.attr].append(node.lineno)
+            elif self._base_expr_depth == 0 and self._type_test_depth > 0:
+                self.type_test_uses[node.attr].append(node.lineno)
 
         if is_write:
             self.attribute_writes[node.attr].append(node.lineno)
@@ -1336,7 +1707,10 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
         for k_node, v_node in zip(node.keys, node.values):
             if k_node is not None:
                 self.visit(k_node)
-            is_bases_key = isinstance(k_node, ast.Constant) and k_node.value in ("_bases", "bases")
+            is_bases_key = isinstance(k_node, ast.Constant) and k_node.value in (
+                "_bases",
+                "bases",
+            )
             if is_bases_key:
                 self._base_expr_depth += 1
                 self.visit(v_node)
@@ -1358,6 +1732,16 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
         if callee in ("isinstance", "issubclass") and len(node.args) >= 2:
             for t in _extract_type_exprs(node.args[1]):
                 self.nominal_admissions.add(t)
+            self.visit(node.func)
+            self.visit(node.args[0])
+            self._type_test_depth += 1
+            self.visit(node.args[1])
+            self._type_test_depth -= 1
+            for extra_arg in node.args[2:]:
+                self.visit(extra_arg)
+            for kw in node.keywords:
+                self.visit(kw.value)
+            return
 
         if (
             callee in ("getattr", "hasattr")
@@ -1560,6 +1944,137 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
 
 
 _PARSED_MODULE_CACHE: dict[tuple[str, int, int, str], ParsedModule] = {}
+_DECL_IMPORTS_CACHE: dict[
+    tuple[str, bool, str], tuple[tuple[StaticClassDeclaration, ...], Mapping[str, str]]
+] = {}
+_EXTERNAL_MRO_MEMO: dict[str, tuple[str, ...] | None] = {}
+
+
+def _extract_decl_and_imports_cached(
+    source: str,
+    *,
+    module_name: str,
+    is_package_init: bool,
+) -> tuple[tuple[StaticClassDeclaration, ...], Mapping[str, str]]:
+    key = (module_name, is_package_init, _digest_text(source))
+    cached = _DECL_IMPORTS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    tree = ast.parse(source)
+    decls = extract_module_class_declarations(tree, module_name=module_name)
+    bindings = extract_module_import_bindings(
+        tree, module_name=module_name, is_package_init=is_package_init
+    )
+    pair = (decls, bindings)
+    if len(_DECL_IMPORTS_CACHE) < 16384:
+        _DECL_IMPORTS_CACHE[key] = pair
+    return pair
+
+
+def _lookup_safe_external_mro(target_sym: str) -> tuple[str, ...] | None:
+    if target_sym in _EXTERNAL_MRO_MEMO:
+        return _EXTERNAL_MRO_MEMO[target_sym]
+    if "." not in target_sym:
+        _EXTERNAL_MRO_MEMO[target_sym] = None
+        return None
+    mod_name, attr_name = target_sym.rsplit(".", 1)
+    top_pkg = mod_name.split(".", 1)[0]
+    if (
+        mod_name not in _SAFE_EXTERNAL_MRO_MODULES
+        and top_pkg not in _SAFE_EXTERNAL_MRO_MODULES
+        and mod_name not in sys.modules
+    ):
+        _EXTERNAL_MRO_MEMO[target_sym] = None
+        return None
+    try:
+        mod_obj = sys.modules.get(mod_name) or importlib.import_module(mod_name)
+        cls_obj = getattr(mod_obj, attr_name, None)
+    except (ImportError, AttributeError, TypeError, ValueError, OSError):
+        _EXTERNAL_MRO_MEMO[target_sym] = None
+        return None
+    if not isinstance(cls_obj, type):
+        _EXTERNAL_MRO_MEMO[target_sym] = None
+        return None
+    chain: list[str] = []
+    for anc in cls_obj.__mro__:
+        if anc is object:
+            chain.append("object")
+        elif anc.__module__ == "builtins":
+            chain.append(anc.__qualname__)
+        else:
+            chain.append(f"{anc.__module__}.{anc.__qualname__}")
+    res = tuple(dict.fromkeys([target_sym, *chain]))
+    _EXTERNAL_MRO_MEMO[target_sym] = res
+    return res
+
+
+def _discover_external_mros(
+    modules: Sequence[ParsedModule],
+    first_party_quals: frozenset[str],
+) -> dict[str, tuple[str, ...]]:
+    ext_mros: dict[str, tuple[str, ...]] = {}
+    for mod in modules:
+        for decl in mod.declarations:
+            for b_expr in decl.base_exprs:
+                clean = b_expr.split("[", 1)[0].strip()
+                target = mod.import_bindings.get(clean, clean)
+                if not target or target in first_party_quals or target in ext_mros:
+                    continue
+                mro_seq = _lookup_safe_external_mro(target)
+                if mro_seq is not None:
+                    ext_mros[target] = mro_seq
+    return ext_mros
+
+
+def _resolve_static_class_graph_fault_tolerant(
+    declarations: Mapping[str, StaticClassDeclaration],
+    *,
+    base_resolver: Mapping[tuple[str, str], str],
+    external_mros: Mapping[str, Sequence[str]],
+) -> tuple[dict[str, StaticResolvedClass], frozenset[str]]:
+    try:
+        return (
+            resolve_static_class_graph(
+                declarations,
+                base_resolver=base_resolver,
+                external_mros=external_mros,
+            ),
+            frozenset(),
+        )
+    except InconsistentC3MroError:
+        sanitized = dict(declarations)
+        culprits: set[str] = set()
+        for _ in range(min(len(sanitized), 64)):
+            try:
+                return (
+                    resolve_static_class_graph(
+                        sanitized,
+                        base_resolver=base_resolver,
+                        external_mros=external_mros,
+                    ),
+                    frozenset(culprits),
+                )
+            except InconsistentC3MroError as exc:
+                msg = str(exc)
+                culprit = ""
+                if "'" in msg:
+                    parts = msg.split("'")
+                    for candidate in parts[1::2]:
+                        if candidate in sanitized and sanitized[candidate].base_exprs:
+                            culprit = candidate
+                            break
+                if not culprit:
+                    break
+                culprits.add(culprit)
+                sanitized[culprit] = replace(sanitized[culprit], base_exprs=())
+        return (
+            resolve_static_class_graph(
+                {q: replace(d, base_exprs=()) for q, d in sanitized.items()},
+                base_resolver={},
+                external_mros={},
+            ),
+            frozenset(sanitized),
+        )
 
 
 def _default_disk_cache_dir() -> Path:
@@ -1581,7 +2096,7 @@ def _repo_cache_shard_path(repo_root: Path, cache_dir: Path | None) -> Path | No
         base_dir = _default_disk_cache_dir()
     else:
         base_dir = cache_dir.resolve()
-    pi_ver = "0.7.0"
+    pi_ver = "0.7.2"
     key = f"{_CACHE_SCHEMA_VERSION}:{pi_ver}:{resolved_root}"
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
     return base_dir / f"repo_{digest}.pkl"
@@ -1598,7 +2113,13 @@ def _load_repo_disk_shard(
         if isinstance(loaded, dict):
             return loaded
     except (
-        OSError, EOFError, pickle.UnpicklingError, AttributeError, ImportError, TypeError, ValueError
+        OSError,
+        EOFError,
+        pickle.UnpicklingError,
+        AttributeError,
+        ImportError,
+        TypeError,
+        ValueError,
     ):
         return {}
     return {}
@@ -1632,9 +2153,27 @@ def _infer_module_name(root: Path, file_path: Path) -> tuple[str, bool]:
     return mod_name, is_init
 
 
+def _is_importable_dotted_module(dotted: str) -> bool:
+    return bool(dotted) and all(part.isidentifier() for part in dotted.split("."))
+
+
 def _is_test_rel_path(rel_path: str) -> bool:
     parts = Path(rel_path).parts
-    if any(p in ("tests", "test", "testing", "benchmarks") for p in parts):
+    if any(
+        p
+        in (
+            "tests",
+            "test",
+            "testing",
+            "benchmarks",
+            "fixtures",
+            "examples",
+            "docs",
+            "validation",
+        )
+        or "-" in p
+        for p in parts[:-1]
+    ):
         return True
     stem = Path(rel_path).stem
     return stem.startswith("test_") or stem.endswith("_test") or stem == "conftest"
@@ -1662,9 +2201,7 @@ def _parse_module_source(
         return None
 
     decls = extract_module_class_declarations(tree, module_name=mod_name)
-    bindings = extract_module_import_bindings(
-        tree, module_name=mod_name, is_package_init=is_init
-    )
+    bindings = extract_module_import_bindings(tree, module_name=mod_name, is_package_init=is_init)
     deep = _ModuleDeepIndexer(module_name=mod_name, is_package_init=is_init)
     deep.visit(tree)
 
@@ -1701,6 +2238,7 @@ def _parse_module_source(
         nominal_admissions=frozenset(deep.nominal_admissions),
         type_switches=tuple(deep.type_switches),
         pattern_sites=tuple(deep.pattern_sites),
+        type_test_uses={k: tuple(v) for k, v in deep.type_test_uses.items()},
     )
 
 
@@ -1861,9 +2399,16 @@ class ProgramGraph:
                 self.functions_by_qualname[fn.qualname] = (mod, fn)
                 self.functions_by_short_name[fn.name].append((mod, fn))
 
+        self._external_mros: dict[str, tuple[str, ...]] = _discover_external_mros(
+            self.modules, frozenset(self.declarations)
+        )
         base_resolver = self._build_base_resolver()
-        self.resolved_classes: dict[str, StaticResolvedClass] = resolve_static_class_graph(
-            self.declarations, base_resolver=base_resolver
+        self.resolved_classes, self.preexisting_c3_culprits = (
+            _resolve_static_class_graph_fault_tolerant(
+                self.declarations,
+                base_resolver=base_resolver,
+                external_mros=self._external_mros,
+            )
         )
 
         self.direct_subclasses_of: dict[str, list[str]] = defaultdict(list)
@@ -1881,7 +2426,12 @@ class ProgramGraph:
         self.qual_use_counts: dict[str, int] = defaultdict(int)
         self.qual_non_base_use_counts: dict[str, int] = defaultdict(int)
         self.qual_external_type_ann_counts: dict[str, int] = defaultdict(int)
+        self.qual_type_test_counts: dict[str, int] = defaultdict(int)
         self.qual_prod_owners: dict[str, set[str]] = defaultdict(set)
+        self.qual_prod_modules: dict[str, set[str]] = defaultdict(set)
+        self.queried_registry_receivers: set[str] = set()
+        self.global_registry_attr_reads: set[str] = set()
+        self.cross_module_imported_symbols: set[str] = set()
         self.global_nominal_admissions: set[str] = set()
         self.public_reexports: set[str] = set()
 
@@ -1895,22 +2445,58 @@ class ProgramGraph:
                 self.global_name_use_counts[name] += len(lines)
                 if not mod.is_test:
                     self.prod_name_use_counts[name] += len(lines)
-                self._credit_symbol_uses(mod, name, lines, local_explicit_spans, self.qual_use_counts)
+                self._credit_symbol_uses(
+                    mod, name, lines, local_explicit_spans, self.qual_use_counts
+                )
             for name, lines in mod.non_base_name_uses.items():
                 self.global_non_base_use_counts[name] += len(lines)
                 self._credit_symbol_uses(
-                    mod, name, lines, local_explicit_spans, self.qual_non_base_use_counts
+                    mod,
+                    name,
+                    lines,
+                    local_explicit_spans,
+                    self.qual_non_base_use_counts,
                 )
             for q_expr, lines in mod.qualified_uses.items():
-                self._credit_symbol_uses(mod, q_expr, lines, local_explicit_spans, self.qual_use_counts)
+                self._credit_symbol_uses(
+                    mod, q_expr, lines, local_explicit_spans, self.qual_use_counts
+                )
             for q_expr, lines in mod.non_base_qualified_uses.items():
                 self._credit_symbol_uses(
-                    mod, q_expr, lines, local_explicit_spans, self.qual_non_base_use_counts
+                    mod,
+                    q_expr,
+                    lines,
+                    local_explicit_spans,
+                    self.qual_non_base_use_counts,
                 )
             for ann_expr, lines in mod.type_annotation_uses.items():
                 self._credit_symbol_uses(
-                    mod, ann_expr, lines, local_explicit_spans, self.qual_external_type_ann_counts
+                    mod,
+                    ann_expr,
+                    lines,
+                    local_explicit_spans,
+                    self.qual_external_type_ann_counts,
                 )
+            for tt_expr, lines in mod.type_test_uses.items():
+                self._credit_symbol_uses(
+                    mod,
+                    tt_expr,
+                    lines,
+                    local_explicit_spans,
+                    self.qual_type_test_counts,
+                )
+            for reg_attr in mod.attribute_reads:
+                if reg_attr in _REGISTRY_QUERY_ATTRS:
+                    self.global_registry_attr_reads.add(reg_attr)
+            for t_site in mod.typed_attributes:
+                if (
+                    not t_site.is_write
+                    and t_site.attr_name in _REGISTRY_QUERY_ATTRS
+                    and t_site.receiver_type
+                ):
+                    rq = self.resolve_symbol(mod.module_name, t_site.receiver_type)
+                    if rq in self.declarations:
+                        self.queried_registry_receivers.add(rq)
 
             if not mod.is_test:
                 # Expand module-local singleton bindings `CONST = Helper()` to consumers of `CONST`
@@ -1923,6 +2509,7 @@ class ProgramGraph:
                     resolved_sym = self.resolve_symbol(mod.module_name, raw_sym)
                     if resolved_sym not in self.declarations:
                         continue
+                    self.qual_prod_modules[resolved_sym].add(mod.module_name)
                     for owner in owners:
                         if owner == f"cls:{resolved_sym}":
                             continue
@@ -1948,11 +2535,16 @@ class ProgramGraph:
                     elif mod.has_star_import and cands:
                         self.global_nominal_admissions.update(cands)
 
+            for bound_target in mod.import_bindings.values():
+                self.cross_module_imported_symbols.add(bound_target)
             if mod.is_package_init:
                 for local_sym, target_sym in mod.import_bindings.items():
                     if not mod.has_explicit_all or local_sym in mod.explicit_all:
                         resolved_exp = self._follow_reexports(target_sym)
-                        if resolved_exp in self.declarations or resolved_exp in self.functions_by_qualname:
+                        if (
+                            resolved_exp in self.declarations
+                            or resolved_exp in self.functions_by_qualname
+                        ):
                             self.public_reexports.add(resolved_exp)
                 if mod.has_explicit_all:
                     for sym in mod.explicit_all:
@@ -1962,7 +2554,7 @@ class ProgramGraph:
 
         bare_val_set: set[str] = set()
         for mod_item in self.modules:
-            for bsite in mod_item.sites_of_kind('bare_value_ref'):
+            for bsite in mod_item.sites_of_kind("bare_value_ref"):
                 resolved_b = self.resolve_symbol(mod_item.module_name, bsite.primary_name)
                 if resolved_b in self.declarations:
                     bare_val_set.add(resolved_b)
@@ -1971,6 +2563,8 @@ class ProgramGraph:
         self._behavioral_cache: dict[str, bool] = {}
         self._live_reg_root_cache: dict[str, bool] = {}
         self._top_import_reach_cache: dict[str, frozenset[str]] = {}
+        self._baseline_quotient_violations_cache: frozenset[str] | None = None
+        self._genuine_reg_cache: dict[str, bool] = {}
         self._ledger_cache: RemovableClassLedger | None = None
 
     def stratum_of(self, dotted_module: str) -> StratumSpec | None:
@@ -1996,36 +2590,6 @@ class ProgramGraph:
             cached = frozenset(visited)
             self._top_import_reach_cache[src_module] = cached
         return dst_module in cached
-
-    def shortest_top_level_import_path(
-        self,
-        src_module: str,
-        target_modules: AbstractSet[str],
-    ) -> tuple[str, ...]:
-        """Return shortest module-load-time import chain from ``src_module`` to any target (or top-level root), else ``()``."""
-        if src_module in target_modules or src_module.split(".", 1)[0] in target_modules:
-            return (src_module,)
-        parents: dict[str, str | None] = {src_module: None}
-        queue: deque[str] = deque([src_module])
-        while queue:
-            cur = queue.popleft()
-            cur_mod = self.modules_by_name.get(cur)
-            if cur_mod is None:
-                continue
-            for imp in sorted(cur_mod.top_level_imported_modules):
-                root_pkg = imp.split(".", 1)[0]
-                if imp in target_modules or root_pkg in target_modules:
-                    chain: list[str] = [imp]
-                    node: str | None = cur
-                    while node is not None:
-                        chain.append(node)
-                        node = parents[node]
-                    chain.reverse()
-                    return tuple(chain)
-                if imp in self.modules_by_name and imp not in parents:
-                    parents[imp] = cur
-                    queue.append(imp)
-        return ()
 
     def _credit_symbol_uses(
         self,
@@ -2183,6 +2747,114 @@ class ProgramGraph:
             mutate_siblings=self.mutate_siblings,
         )
 
+    def resolve_classes_with_overrides(
+        self,
+        overrides: Mapping[Path, str],
+    ) -> tuple[dict[str, StaticClassDeclaration], dict[str, StaticResolvedClass]]:
+        """Fast MRO/class-resolution oracle pass skipping ``_ModuleDeepIndexer`` on unchanged files."""
+        resolved_overrides = {p.resolve(): src for p, src in overrides.items()}
+        decls_by_qual: dict[str, StaticClassDeclaration] = {}
+        mod_decls: list[tuple[str, tuple[StaticClassDeclaration, ...]]] = []
+        bindings_by_mod: dict[str, Mapping[str, str]] = {}
+        classes_by_short: dict[str, list[str]] = defaultdict(list)
+        seen_paths: set[Path] = set()
+
+        for mod in self.modules:
+            seen_paths.add(mod.path)
+            if mod.path in resolved_overrides:
+                new_src = resolved_overrides[mod.path]
+                if not new_src:
+                    continue
+                d_seq, b_map = _extract_decl_and_imports_cached(
+                    new_src,
+                    module_name=mod.module_name,
+                    is_package_init=mod.is_package_init,
+                )
+            else:
+                d_seq = mod.declarations
+                b_map = mod.import_bindings
+            bindings_by_mod[mod.module_name] = b_map
+            mod_decls.append((mod.module_name, d_seq))
+            for d in d_seq:
+                decls_by_qual[d.qualname] = d
+                classes_by_short[d.simple_name].append(d.qualname)
+
+        for path, new_src in resolved_overrides.items():
+            if path not in seen_paths and new_src:
+                mod_name, is_init, _ = self.dotted_module_for_path(path)
+                d_seq, b_map = _extract_decl_and_imports_cached(
+                    new_src,
+                    module_name=mod_name,
+                    is_package_init=is_init,
+                )
+                bindings_by_mod[mod_name] = b_map
+                mod_decls.append((mod_name, d_seq))
+                for d in d_seq:
+                    decls_by_qual[d.qualname] = d
+                    classes_by_short[d.simple_name].append(d.qualname)
+
+        def _follow(sym: str) -> str:
+            cur = sym
+            seen: set[str] = set()
+            while cur not in seen and cur not in decls_by_qual and "." in cur:
+                seen.add(cur)
+                m_part, a_part = cur.rsplit(".", 1)
+                b_map = bindings_by_mod.get(m_part)
+                if b_map is None or a_part not in b_map:
+                    break
+                cur = b_map[a_part]
+            return cur
+
+        def _resolve_sym(m_name: str, raw_expr: str) -> str:
+            clean = raw_expr.split("[", 1)[0].strip()
+            if not clean:
+                return ""
+            if clean in decls_by_qual:
+                return clean
+            local_c = f"{m_name}.{clean}"
+            if local_c in decls_by_qual:
+                return local_c
+            b_map = bindings_by_mod.get(m_name)
+            if b_map is not None:
+                if clean in b_map:
+                    return _follow(b_map[clean])
+                if "." in clean:
+                    head, rest = clean.split(".", 1)
+                    if head in b_map:
+                        return _follow(f"{b_map[head]}.{rest}")
+            followed = _follow(clean)
+            if followed in decls_by_qual:
+                return followed
+            cands = classes_by_short.get(_short_name(clean), ())
+            return cands[0] if len(cands) == 1 else followed
+
+        resolver: dict[tuple[str, str], str] = {}
+        for m_name, d_seq in mod_decls:
+            for d in d_seq:
+                for b_expr in d.base_exprs:
+                    stripped = b_expr.split("[", 1)[0].strip()
+                    res = _resolve_sym(m_name, stripped)
+                    if res:
+                        resolver[(m_name, stripped)] = res
+
+        if self.preexisting_c3_culprits:
+            for c_q in self.preexisting_c3_culprits:
+                if c_q in decls_by_qual:
+                    decls_by_qual[c_q] = replace(decls_by_qual[c_q], base_exprs=())
+        resolved_map = resolve_static_class_graph(
+            decls_by_qual,
+            base_resolver=resolver,
+            external_mros=self._external_mros,
+        )
+        return decls_by_qual, resolved_map
+
+    def baseline_quotient_violations(self) -> frozenset[str]:
+        if self._baseline_quotient_violations_cache is None:
+            self._baseline_quotient_violations_cache = frozenset(
+                verify_class_quotient_soundness(self.resolved_classes, self.resolved_classes)
+            )
+        return self._baseline_quotient_violations_cache
+
     def _follow_reexports(self, symbol: str) -> str:
         cur = symbol
         seen: set[str] = set()
@@ -2233,6 +2905,73 @@ class ProgramGraph:
                         resolver[(mod.module_name, stripped)] = resolved
         return resolver
 
+    @staticmethod
+    def default_cache_dir() -> Path:
+        """Return the shared XDG/home cache directory for ProgramGraph shards."""
+        xdg_raw = os.environ.get("XDG_CACHE_HOME", "").strip()
+        base = Path(xdg_raw).expanduser() if xdg_raw else (Path.home() / ".cache")
+        return (base / "nominal-refactor-advisor").resolve()
+
+    def shortest_top_level_import_path(
+        self,
+        src_module: str,
+        target_modules: AbstractSet[str],
+    ) -> tuple[str, ...]:
+        """Return shortest module-load-time import chain from ``src_module`` to any target (or top-level root), else ``()``."""
+        if src_module in target_modules or src_module.split(".", 1)[0] in target_modules:
+            return (src_module,)
+        parents: dict[str, str | None] = {src_module: None}
+        queue: deque[str] = deque([src_module])
+        while queue:
+            cur = queue.popleft()
+            cur_mod = self.modules_by_name.get(cur)
+            if cur_mod is None:
+                continue
+            for imp in sorted(cur_mod.top_level_imported_modules):
+                root_pkg = imp.split(".", 1)[0]
+                if imp in target_modules or root_pkg in target_modules:
+                    chain: list[str] = [imp]
+                    node: str | None = cur
+                    while node is not None:
+                        chain.append(node)
+                        node = parents[node]
+                    chain.reverse()
+                    return tuple(chain)
+                if imp in self.modules_by_name and imp not in parents:
+                    parents[imp] = cur
+                    queue.append(imp)
+        return ()
+
+    def class_has_dynamic_metaclass_getattr(self, qualname: str) -> bool:
+        """Return True if ``qualname`` or an MRO ancestor uses a metaclass with ``__getattr__``."""
+        rcls = self.resolved_classes.get(qualname)
+        if rcls is None:
+            return False
+        for anc in rcls.mro:
+            anc_decl = self.declarations.get(anc)
+            if anc_decl is None or not anc_decl.explicit_metaclass:
+                continue
+            anc_mod = self.class_module[anc]
+            meta_q = self.resolve_symbol(anc_mod.module_name, anc_decl.explicit_metaclass)
+            meta_rcls = self.resolved_classes.get(meta_q)
+            if meta_rcls is not None:
+                for m_anc in meta_rcls.mro:
+                    m_decl = self.declarations.get(m_anc)
+                    if m_decl is not None and (
+                        "__getattr__" in m_decl.member_map()
+                        or "__getattribute__" in m_decl.member_map()
+                    ):
+                        return True
+            elif _short_name(anc_decl.explicit_metaclass) not in (
+                "ABCMeta",
+                "AutoRegisterMeta",
+                "EnumMeta",
+                "EnumType",
+                "type",
+            ):
+                return True
+        return False
+
     def is_first_party_class(self, qualname: str) -> bool:
         return qualname in self.declarations
 
@@ -2245,9 +2984,23 @@ class ProgramGraph:
         if rcls is None:
             return False
         for anc in rcls.mro:
-            if anc in self.declarations or anc in _ALLOWED_CLOSED_EXTERNAL_ANCESTORS:
+            if anc in self.declarations:
+                anc_decl = self.declarations[anc]
+                anc_mod = self.class_module[anc]
+                for raw_b in anc_decl.base_exprs:
+                    resolved_b = self.resolve_symbol(anc_mod.module_name, raw_b)
+                    if (
+                        resolved_b not in self.declarations
+                        and resolved_b not in _ALLOWED_CLOSED_EXTERNAL_ANCESTORS
+                        and _short_name(raw_b) not in _CLOSED_EXTERNAL_SHORT_NAMES
+                        and _short_name(resolved_b) not in _CLOSED_EXTERNAL_SHORT_NAMES
+                    ):
+                        return False
                 continue
-            if _short_name(anc) in ("ABC", "DeclaredFamily", "MroDispatch", "AutoRegisterMeta"):
+            if (
+                anc in _ALLOWED_CLOSED_EXTERNAL_ANCESTORS
+                or _short_name(anc) in _CLOSED_EXTERNAL_SHORT_NAMES
+            ):
                 continue
             return False
         return True
@@ -2289,8 +3042,7 @@ class ProgramGraph:
         if decl is None:
             return False
         result = any(
-            isinstance(m, MethodMember) and not is_zero_arg_constant_method(m)
-            for m in decl.members
+            isinstance(m, MethodMember) and not is_zero_arg_constant_method(m) for m in decl.members
         )
         self._behavioral_cache[qualname] = result
         return result
@@ -2311,17 +3063,111 @@ class ProgramGraph:
             return True
         return False
 
+    def _decl_opts_out_of_registration(self, decl: StaticClassDeclaration) -> bool:
+        kw_map = dict(decl.class_keywords)
+        return (
+            kw_map.get("register") == "False"
+            or kw_map.get("abstract") == "True"
+            or kw_map.get("declared_name") == "None"
+        )
+
+    def has_genuine_registration_contract(self, qualname: str) -> bool:
+        cached = self._genuine_reg_cache.get(qualname)
+        if cached is not None:
+            return cached
+        rcls = self.resolved_classes.get(qualname)
+        if rcls is None:
+            return False
+        if any(
+            k not in _NON_DOMAIN_CLASS_KEYWORDS
+            for anc in rcls.mro
+            if anc in self.declarations
+            for k, _ in self.declarations[anc].class_keywords
+        ):
+            self._genuine_reg_cache[qualname] = True
+            return True
+        if not rcls.has_registration_contract:
+            self._genuine_reg_cache[qualname] = False
+            return False
+        genuine = False
+        for reason in rcls.registration_reasons:
+            if reason.startswith("init_subclass(") or "__init_subclass__" in reason:
+                for anc in rcls.mro:
+                    anc_decl = self.declarations.get(anc)
+                    if anc_decl is None:
+                        continue
+                    hook_m = anc_decl.member_map().get("__init_subclass__")
+                    if isinstance(hook_m, MethodMember) and _init_subclass_performs_registration(
+                        hook_m
+                    ):
+                        genuine = True
+                        break
+            else:
+                genuine = True
+            if genuine:
+                break
+        self._genuine_reg_cache[qualname] = genuine
+        return genuine
+
+    def is_cargo_cult_declared_family_root(self, qualname: str) -> bool:
+        """Paper 1 §3.3 & §6.7: DeclaredFamily/AutoRegisterMeta root with <=1 child & 0 registry consumers."""
+        if not self.is_writable_prod_class(qualname) or qualname in self.public_reexports:
+            return False
+        decl = self.declarations[qualname]
+        directly_declares_registry = any(
+            _short_name(b) in ("DeclaredFamily", "AutoRegisterMeta") for b in decl.base_exprs
+        ) or _short_name(decl.explicit_metaclass) in (
+            "DeclaredFamily",
+            "AutoRegisterMeta",
+        )
+        if not directly_declares_registry:
+            return False
+        descendants = self.subclasses_of.get(qualname, ())
+        concrete_descendants = [
+            sub_q
+            for sub_q in descendants
+            if not self._decl_opts_out_of_registration(self.declarations[sub_q])
+            and not (
+                self.resolved_classes[sub_q].uses_abc_meta
+                and self.resolved_classes[sub_q].effective_abstract_methods
+            )
+        ]
+        if len(concrete_descendants) >= 2:
+            return False
+        has_domain_kw = any(k not in _NON_DOMAIN_CLASS_KEYWORDS for k, _ in decl.class_keywords)
+        if len(concrete_descendants) == 1 and has_domain_kw:
+            child_q = concrete_descendants[0]
+            if (
+                self.qual_non_base_use_counts.get(qualname, 0) > 0
+                or self.qual_non_base_use_counts.get(child_q, 0) > 0
+                or child_q in self.public_reexports
+            ):
+                return False
+        family_nodes = (qualname, *descendants)
+        if any(node in self.queried_registry_receivers for node in family_nodes):
+            return False
+        for node in family_nodes:
+            n_decl = self.declarations.get(node)
+            if n_decl is not None:
+                hook_m = n_decl.member_map().get("__init_subclass__")
+                if isinstance(hook_m, MethodMember) and _init_subclass_performs_registration(
+                    hook_m
+                ):
+                    return False
+        c_mod = self.class_module[qualname]
+        return not any(attr in c_mod.attribute_reads for attr in _REGISTRY_QUERY_ATTRS)
+
     def is_live_registration_tree(self, qualname: str) -> bool:
         rcls = self.resolved_classes.get(qualname)
         if rcls is None:
             return False
         has_kw_hook = any(
-            k not in ("metaclass", "register")
+            k not in _NON_DOMAIN_CLASS_KEYWORDS
             for anc in rcls.mro
             if anc in self.declarations
             for k, _ in self.declarations[anc].class_keywords
         )
-        if not rcls.has_registration_contract and not has_kw_hook:
+        if not self.has_genuine_registration_contract(qualname) and not has_kw_hook:
             return False
         if self._has_external_domain_registry_base(qualname):
             return True
@@ -2330,14 +3176,16 @@ class ProgramGraph:
             for anc in reversed(rcls.mro)
             if anc in self.declarations
             and (
-                self.resolved_classes[anc].has_registration_contract
+                self.has_genuine_registration_contract(anc)
                 or any(
-                    k not in ("metaclass", "register")
+                    k not in _NON_DOMAIN_CLASS_KEYWORDS
                     for k, _ in self.declarations[anc].class_keywords
                 )
             )
         ]
         root_q = fp_reg_ancs[0] if fp_reg_ancs else qualname
+        if self.is_cargo_cult_declared_family_root(root_q):
+            return False
         cached = self._live_reg_root_cache.get(root_q)
         if cached is not None:
             return cached
@@ -2360,7 +3208,7 @@ class ProgramGraph:
         decl = rcls.declaration
         if [c for c in self.direct_subclasses_of.get(qualname, ()) if c not in dead_subclasses]:
             return False
-        if dict(decl.class_keywords).get("register") == "False":
+        if self._decl_opts_out_of_registration(decl):
             return False
         if any(_short_name(b) == "ABC" for b in decl.base_exprs) or (
             rcls.uses_abc_meta and rcls.effective_abstract_methods
@@ -2369,14 +3217,14 @@ class ProgramGraph:
         if any(k == "affix" for k, _ in decl.class_keywords):
             return False
         has_kw_hook = any(
-            k not in ("metaclass", "register")
+            k not in _NON_DOMAIN_CLASS_KEYWORDS
             for anc in rcls.mro
             if anc in self.declarations
             for k, _ in self.declarations[anc].class_keywords
         )
         if has_kw_hook and self._has_external_domain_registry_base(qualname):
             return True
-        if not rcls.has_registration_contract and not has_kw_hook:
+        if not self.has_genuine_registration_contract(qualname) and not has_kw_hook:
             return False
         return self.is_live_registration_tree(qualname)
 
@@ -2387,9 +3235,10 @@ class ProgramGraph:
         if qualname in self.public_reexports or self.has_direct_nominal_type_test(qualname):
             return True
         if any(
-            k not in ("metaclass", "register") for k, _ in rcls.declaration.class_keywords
+            k not in _NON_DOMAIN_CLASS_KEYWORDS for k, _ in rcls.declaration.class_keywords
         ) and (
-            self.is_live_registration_tree(qualname) or bool(self.direct_subclasses_of.get(qualname))
+            self.is_live_registration_tree(qualname)
+            or bool(self.direct_subclasses_of.get(qualname))
         ):
             return True
         if self.is_exception_lineage(qualname) and (
@@ -2431,9 +3280,7 @@ class ProgramGraph:
                 for ln in member.source_text.splitlines()[1:]
                 if ln.strip() and not ln.strip().startswith(("'", '"'))
             ]
-            if len(body_lines) <= 1 and (
-                not body_lines or body_lines[0] in _TRIVIAL_METHOD_BODIES
-            ):
+            if len(body_lines) <= 1 and (not body_lines or body_lines[0] in _TRIVIAL_METHOD_BODIES):
                 return None
         return CapabilityKey(
             name=member.name,
@@ -2481,6 +3328,8 @@ class ProgramGraph:
             if self.has_direct_nominal_type_test(qual) or self.is_exception_lineage(qual):
                 continue
             if any(k not in ("metaclass", "register") for k, _ in decl.class_keywords):
+                continue
+            if not _is_importable_dotted_module(self.class_module[qual].module_name):
                 continue
             reg_disc = (
                 decl.simple_name
@@ -2539,9 +3388,38 @@ class ProgramGraph:
                 )
             )
         clusters.sort(
-            key=lambda c: (-len(c.removable_qualnames), -c.removable_loc, c.anchor_qualname)
+            key=lambda c: (
+                -len(c.removable_qualnames),
+                -c.removable_loc,
+                c.anchor_qualname,
+            )
         )
         return tuple(clusters)
+
+    def is_uninstantiated_single_consumer(
+        self,
+        qual: str,
+        child_q: str,
+    ) -> bool:
+        """Paper 1 Prop. 4.23(2) & Thm. 4.8: 1-child base with 0 instantiations/runtime value uses."""
+        rcls = self.resolved_classes.get(qual)
+        child_rcls = self.resolved_classes.get(child_q)
+        if rcls is None or child_rcls is None:
+            return False
+        decl = rcls.declaration
+        if (
+            qual in self.public_reexports
+            or self.is_exception_lineage(qual)
+            or any(k not in _NON_DOMAIN_CLASS_KEYWORDS for k, _ in decl.class_keywords)
+        ):
+            return False
+        non_base = self.qual_non_base_use_counts.get(qual, 0)
+        if non_base == 0:
+            return not self.has_direct_nominal_type_test(qual)
+        pure_type_uses = self.qual_external_type_ann_counts.get(
+            qual, 0
+        ) + self.qual_type_test_counts.get(qual, 0)
+        return non_base == pure_type_uses
 
     def compute_single_consumer_collapses(
         self,
@@ -2559,15 +3437,9 @@ class ProgramGraph:
             child_q = live_children[0]
             if not self.is_writable_prod_class(child_q):
                 continue
-            decl = rcls.declaration
-            if (
-                self.qual_non_base_use_counts.get(qual, 0) > 0
-                or qual in self.public_reexports
-                or self.has_direct_nominal_type_test(qual)
-                or self.is_exception_lineage(qual)
-                or any(k not in ("metaclass", "register") for k, _ in decl.class_keywords)
-            ):
+            if not self.is_uninstantiated_single_consumer(qual, child_q):
                 continue
+            decl = rcls.declaration
             child_rcls = self.resolved_classes[child_q]
             child_decl = child_rcls.declaration
             if (
@@ -2576,8 +3448,10 @@ class ProgramGraph:
                 and any(isinstance(m, MethodMember) and m.is_abstract for m in decl.members)
             ):
                 continue
-            has_fields = any(isinstance(m, FieldMember) for m in decl.members)
-            if has_fields and decl.dataclass_policy != child_decl.dataclass_policy:
+            has_instance_fields = any(
+                isinstance(m, FieldMember) and "ClassVar" not in m.annotation for m in decl.members
+            )
+            if has_instance_fields and decl.dataclass_policy != child_decl.dataclass_policy:
                 continue
             if child_decl.form.is_dynamic and (decl.members or len(decl.base_exprs) > 1):
                 continue
@@ -2616,7 +3490,10 @@ class ProgramGraph:
         multi_leaves: dict[str, tuple[str, ...]] = {}
         base_to_leaves: dict[str, list[str]] = defaultdict(list)
         for qual, rcls in sorted(self.resolved_classes.items()):
-            if not self._is_zero_computation_leaf_candidate(qual, excluded) or qual in self.public_reexports:
+            if (
+                not self._is_zero_computation_leaf_candidate(qual, excluded)
+                or qual in self.public_reexports
+            ):
                 continue
             fp_bases = tuple(b for b in rcls.resolved_bases if b in self.declarations)
             if len(fp_bases) >= 2:
@@ -2717,7 +3594,11 @@ class ProgramGraph:
             )
 
         clusters.sort(
-            key=lambda c: (-len(c.removable_qualnames), -c.removable_loc, c.member_qualnames[0])
+            key=lambda c: (
+                -len(c.removable_qualnames),
+                -c.removable_loc,
+                c.member_qualnames[0],
+            )
         )
         return tuple(clusters)
 
@@ -2729,19 +3610,29 @@ class ProgramGraph:
         by_root_schema: dict[tuple[str, tuple[str, ...]], list[str]] = defaultdict(list)
 
         for qual, rcls in sorted(self.resolved_classes.items()):
-            if not self._is_zero_computation_leaf_candidate(qual, excluded) or len(rcls.resolved_bases) > 1:
+            if (
+                not self._is_zero_computation_leaf_candidate(qual, excluded)
+                or len(rcls.resolved_bases) > 1
+            ):
                 continue
             is_dc_lineage = any(
                 self.declarations[a].dataclass_policy.is_dataclass
                 for a in rcls.mro
                 if a in self.declarations
             )
-            if not rcls.declaration.form.is_dynamic and not is_dc_lineage and bool(self.qual_prod_owners.get(qual)):
+            if (
+                not rcls.declaration.form.is_dynamic
+                and not is_dc_lineage
+                and bool(self.qual_prod_owners.get(qual))
+            ):
                 continue
             parent_q = rcls.resolved_bases[0] if rcls.resolved_bases else "object"
             decl = rcls.declaration
             if parent_q not in _GENERIC_ROOT_PARENTS and _short_name(parent_q) not in (
-                "ABC", "DeclaredFamily", "AutoRegisterMeta", "object"
+                "ABC",
+                "DeclaredFamily",
+                "AutoRegisterMeta",
+                "object",
             ):
                 by_named_parent[parent_q].append(qual)
             else:
@@ -2757,7 +3648,9 @@ class ProgramGraph:
             removable = ordered if parent_q in self.declarations else ordered[1:]
             if not removable:
                 continue
-            all_keys = tuple(sorted({m.name for q in ordered for m in self.declarations[q].members}))
+            all_keys = tuple(
+                sorted({m.name for q in ordered for m in self.declarations[q].members})
+            )
             rem_loc = sum(
                 max(self.declarations[q].end_lineno - self.declarations[q].lineno + 1, 1)
                 for q in removable
@@ -2798,7 +3691,11 @@ class ProgramGraph:
             )
 
         clusters.sort(
-            key=lambda c: (-len(c.removable_qualnames), -c.removable_loc, c.anchor_qualname)
+            key=lambda c: (
+                -len(c.removable_qualnames),
+                -c.removable_loc,
+                c.anchor_qualname,
+            )
         )
         return tuple(clusters)
 
@@ -2900,7 +3797,8 @@ class ProgramGraph:
                     escapes_public_ret = any(
                         fn.enclosing_class == host_q
                         and not fn.name.startswith("_")
-                        and decl.simple_name in _extract_annotation_identifiers(fn.return_annotation)
+                        and decl.simple_name
+                        in _extract_annotation_identifiers(fn.return_annotation)
                         for fn in host_mod.functions
                     )
                     if not escapes_public_ret:
@@ -3026,7 +3924,11 @@ class ProgramGraph:
         field_sets: dict[str, frozenset[tuple[str, str]]] = {}
         inverted: dict[tuple[str, str], list[str]] = defaultdict(list)
         for qual, rcls in sorted(self.resolved_classes.items()):
-            if qual in excluded or qual in reported_mirrors or not self.is_writable_prod_class(qual):
+            if (
+                qual in excluded
+                or qual in reported_mirrors
+                or not self.is_writable_prod_class(qual)
+            ):
                 continue
             fset = frozenset(
                 (m.name, _short_ann(m.annotation))
@@ -3071,9 +3973,8 @@ class ProgramGraph:
                 larger = max(len(fset), len(other_fset))
                 # Exact subset (shared_cnt == smaller and smaller >= 3) or at most 1 unshared extra field on >= 4-field DTOs
                 is_exact_or_near_projection = (
-                    (shared_cnt == smaller and smaller >= 3 and smaller * 2 >= larger)
-                    or (shared_cnt >= 4 and smaller - shared_cnt <= 1)
-                )
+                    shared_cnt == smaller and smaller >= 3 and smaller * 2 >= larger
+                ) or (shared_cnt >= 4 and smaller - shared_cnt <= 1)
                 if not is_exact_or_near_projection:
                     continue
                 reported_mirrors.add(other_q)
@@ -3141,11 +4042,13 @@ class ProgramGraph:
             crossings = sum(
                 1
                 for other_ext in extent_list
-                if other_ext != ext and (ext & other_ext) and (ext - other_ext) and (other_ext - ext)
+                if other_ext != ext
+                and (ext & other_ext)
+                and (ext - other_ext)
+                and (other_ext - ext)
             )
             anc_sets = [
-                set(self.resolved_classes[q].mro[1:]) - {"builtins.object", "object"}
-                for q in ext
+                set(self.resolved_classes[q].mro[1:]) - {"builtins.object", "object"} for q in ext
             ]
             common_ancs = set.intersection(*anc_sets) if anc_sets else set()
             divergent_parents = sum(1 for a_set in anc_sets if a_set - common_ancs)
