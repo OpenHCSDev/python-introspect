@@ -115,3 +115,46 @@ class BetaRowEntry(RowEntry):
     # Referenced class-value nominal keys (ChannelAxis, TimeAxis) are excluded, while zero-ref dict-row leaves remain candidates
     assert "pkg.families.AxisKey" not in data_clusters
     assert "pkg.families.RowEntry" in data_clusters
+
+
+def test_cartesian_constant_deltas_preserved_while_registered_value_tokens_excluded(tmp_path):
+    from python_introspect.program_graph import ProgramGraph
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+    (tmp_path / "mod.py").write_text(
+        "from metaclass_registry import AutoRegisterMeta\n\n"
+        "class SolverBase:\n"
+        "    def run(self) -> int:\n"
+        "        return 1\n\n"
+        "class LegitA(SolverBase):\n"
+        "    def step_a(self) -> int:\n"
+        "        return 2\n\n"
+        "class LegitB(SolverBase):\n"
+        "    def step_b(self) -> int:\n"
+        "        return 3\n\n"
+        "class HeldOutA(LegitA):\n"
+        "    split = 'held_out'\n\n"
+        "class HeldOutB(LegitB):\n"
+        "    split = 'held_out'\n\n"
+        "class AxisToken(metaclass=AutoRegisterMeta):\n"
+        "    __registry_key__ = 'code'\n"
+        "    code = ''\n\n"
+        "class ZAxis(AxisToken):\n"
+        "    code = 'z'\n\n"
+        "class ChannelAxis(AxisToken):\n"
+        "    code = 'c'\n\n"
+        "class DictRowEntry(metaclass=AutoRegisterMeta):\n"
+        "    __registry_key__ = 'key'\n"
+        "    key = ''\n\n"
+        "class RowOne(DictRowEntry):\n"
+        "    key = 'one'\n\n"
+        "class RowTwo(DictRowEntry):\n"
+        "    key = 'two'\n\n"
+        "LIVE = (DictRowEntry, AxisToken, HeldOutA, HeldOutB, ZAxis, ChannelAxis)\n",
+        encoding="utf-8",
+    )
+    g = ProgramGraph.build(tmp_path)
+    ledger = g.compute_removable_class_ledger()
+    assert set(ledger.cartesian_qualnames) == {"mod.HeldOutA", "mod.HeldOutB"}
+    dl_quals = {q for c in ledger.data_leaf_clusters for q in c.removable_qualnames}
+    assert {"mod.RowOne", "mod.RowTwo"} <= dl_quals
+    assert "mod.ZAxis" not in dl_quals and "mod.ChannelAxis" not in dl_quals

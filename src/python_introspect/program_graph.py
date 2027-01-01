@@ -6,9 +6,11 @@ import ast
 import hashlib
 import os
 import pickle
+import sys
 import time
 from collections import Counter, defaultdict, deque
-from collections.abc import Set as AbstractSet, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -23,7 +25,6 @@ from .static_class_semantics import (
     resolve_static_class_graph,
 )
 
-import sys
 if sys.version_info >= (3, 11):
     import tomllib
 else:
@@ -2599,14 +2600,6 @@ class ProgramGraph:
         ):
             return False
         decl = self.declarations[qual]
-        rcls = self.resolved_classes.get(qual)
-        is_dc_lineage = rcls is not None and any(
-            self.declarations[a].dataclass_policy.is_dataclass
-            for a in rcls.mro
-            if a in self.declarations
-        )
-        if not is_dc_lineage and bool(self.qual_prod_owners.get(qual)):
-            return False
         if any(k not in ("metaclass", "register") for k, _ in decl.class_keywords):
             return False
         if self.has_behavioral_computation(qual):
@@ -2737,6 +2730,13 @@ class ProgramGraph:
 
         for qual, rcls in sorted(self.resolved_classes.items()):
             if not self._is_zero_computation_leaf_candidate(qual, excluded) or len(rcls.resolved_bases) > 1:
+                continue
+            is_dc_lineage = any(
+                self.declarations[a].dataclass_policy.is_dataclass
+                for a in rcls.mro
+                if a in self.declarations
+            )
+            if not rcls.declaration.form.is_dynamic and not is_dc_lineage and bool(self.qual_prod_owners.get(qual)):
                 continue
             parent_q = rcls.resolved_bases[0] if rcls.resolved_bases else "object"
             decl = rcls.declaration
