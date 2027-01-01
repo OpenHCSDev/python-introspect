@@ -9,7 +9,7 @@ Extensibility:
     type resolution for framework-specific types (lazy configs, proxies, etc.)
 """
 
-__version__ = "0.7.1"
+__version__ = "0.7.2"
 
 from python_introspect.field_label import DeclaredDisplayLabel, FieldLabel, declared_field_label
 
