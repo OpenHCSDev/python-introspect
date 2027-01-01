@@ -9,7 +9,7 @@ Extensibility:
     type resolution for framework-specific types (lazy configs, proxies, etc.)
 """
 
-__version__ = "0.7.4"
+__version__ = "0.7.5"
 
 from python_introspect.field_label import DeclaredDisplayLabel, FieldLabel, declared_field_label
 
@@ -58,6 +58,7 @@ from .jsonable import (
     JsonValue,
     MemberFamily,
     RegisteredClassChoices,
+    SubclassTypeChoices,
     registered_class_from_key,
     to_jsonable,
 )
@@ -190,6 +191,7 @@ __all__ = [
     "NonDataclassPolicy",
     "ParameterInfo",
     "RegisteredClassChoices",
+    "SubclassTypeChoices",
     # Runtime-supplied callable parameters
     "RuntimeParameterDeclarationABC",
     "SignatureAnalysisError",

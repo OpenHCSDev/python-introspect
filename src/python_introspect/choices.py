@@ -88,5 +88,7 @@ def declared_annotation_choices(annotation: object) -> AnnotationChoices | None:
     if origin is tuple and len(members) == 2 and members[1] is Ellipsis:
         return declared_annotation_choices(members[0])
     if origin is type and len(members) == 1:
+        from . import jsonable as _ensure_jsonable_registrations  # noqa: F401
+
         return type_annotation_choices(members[0])
     return None

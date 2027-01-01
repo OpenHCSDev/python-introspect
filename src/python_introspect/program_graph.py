@@ -16,6 +16,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .static_class_semantics import (
+    _REGISTRATION_SHORT_NAMES,
+    _short_symbol,
     FieldMember,
     InconsistentC3MroError,
     MethodMember,
@@ -1974,7 +1976,48 @@ _PARSED_MODULE_CACHE: dict[tuple[str, int, int, str], ParsedModule] = {}
 _DECL_IMPORTS_CACHE: dict[
     tuple[str, bool, str], tuple[tuple[StaticClassDeclaration, ...], Mapping[str, str]]
 ] = {}
-_EXTERNAL_MRO_MEMO: dict[str, tuple[str, ...] | None] = {}
+_EXTERNAL_MRO_MEMO: dict[tuple[tuple[str, ...], str], tuple[tuple[str, ...], frozenset[str]] | None] = {}
+_EXTERNAL_MOD_CACHE: dict[tuple[tuple[str, ...], str], tuple[dict[str, StaticClassDeclaration], Mapping[str, str]] | None] = {}
+
+
+def _collect_external_search_roots(primary_root: Path | None = None) -> tuple[Path, ...]:
+    candidates: list[Path] = []
+    venv_env = os.environ.get("VIRTUAL_ENV", "").strip()
+    if venv_env:
+        vp = Path(venv_env)
+        if vp.is_dir():
+            candidates.extend(sorted(vp.glob("lib/python*/site-packages")))
+            win_sp = vp / "Lib" / "site-packages"
+            if win_sp.is_dir():
+                candidates.append(win_sp)
+    for entry in sys.path:
+        if not entry:
+            continue
+        p = Path(entry)
+        if p.is_dir() and ("site-packages" in p.parts or "dist-packages" in p.parts):
+            candidates.append(p)
+    expanded: list[Path] = []
+    seen: set[Path] = set()
+    excl = primary_root.resolve() if primary_root is not None else None
+    for sp in candidates:
+        rsp = sp.resolve()
+        if rsp not in seen and rsp != excl:
+            seen.add(rsp)
+            expanded.append(rsp)
+        for pth in sorted(sp.glob("*.pth")):
+            try:
+                lines = pth.read_text(encoding="utf-8", errors="ignore").splitlines()
+            except OSError:
+                continue
+            for raw in lines:
+                line = raw.strip()
+                if not line or line.startswith("#") or line.startswith("import "):
+                    continue
+                cand = (sp / line).resolve() if not Path(line).is_absolute() else Path(line).resolve()
+                if cand.is_dir() and cand not in seen and cand != excl:
+                    seen.add(cand)
+                    expanded.append(cand)
+    return tuple(expanded)
 
 
 def _extract_decl_and_imports_cached(
@@ -1998,12 +2041,169 @@ def _extract_decl_and_imports_cached(
     return pair
 
 
-def _lookup_safe_external_mro(target_sym: str) -> tuple[str, ...] | None:
-    if target_sym in _EXTERNAL_MRO_MEMO:
-        return _EXTERNAL_MRO_MEMO[target_sym]
-    if "." not in target_sym:
-        _EXTERNAL_MRO_MEMO[target_sym] = None
+def _load_external_ast_module(
+    mod_name: str,
+    roots: tuple[Path, ...],
+    roots_key: tuple[str, ...],
+) -> tuple[dict[str, StaticClassDeclaration], Mapping[str, str]] | None:
+    ckey = (roots_key, mod_name)
+    if ckey in _EXTERNAL_MOD_CACHE:
+        return _EXTERNAL_MOD_CACHE[ckey]
+    parts = mod_name.split(".")
+    found_path: Path | None = None
+    is_pkg = False
+    for root in roots:
+        pkg_init = root.joinpath(*parts, "__init__.py")
+        if pkg_init.is_file():
+            found_path = pkg_init
+            is_pkg = True
+            break
+        mod_py = root.joinpath(*parts[:-1], f"{parts[-1]}.py") if len(parts) > 1 else (root / f"{parts[0]}.py")
+        if mod_py.is_file():
+            found_path = mod_py
+            is_pkg = False
+            break
+    if found_path is None:
+        _EXTERNAL_MOD_CACHE[ckey] = None
         return None
+    try:
+        src = found_path.read_text(encoding="utf-8")
+        decls, bindings = _extract_decl_and_imports_cached(
+            src, module_name=mod_name, is_package_init=is_pkg
+        )
+    except (OSError, SyntaxError, ValueError):
+        _EXTERNAL_MOD_CACHE[ckey] = None
+        return None
+    res = ({d.qualname: d for d in decls}, bindings)
+    _EXTERNAL_MOD_CACHE[ckey] = res
+    return res
+
+
+def _resolve_external_ast_class(
+    sym: str,
+    roots: tuple[Path, ...],
+    roots_key: tuple[str, ...],
+    *,
+    depth: int = 0,
+) -> tuple[str, StaticClassDeclaration, str, Mapping[str, str]] | None:
+    if depth > 12 or "." not in sym:
+        return None
+    parts = sym.split(".")
+    for split_at in range(len(parts) - 1, 0, -1):
+        mod_name = ".".join(parts[:split_at])
+        rem = parts[split_at:]
+        loaded = _load_external_ast_module(mod_name, roots, roots_key)
+        if loaded is None:
+            continue
+        decls_by_qual, bindings = loaded
+        cand_qual = f"{mod_name}.{'.'.join(rem)}"
+        if cand_qual in decls_by_qual:
+            return (cand_qual, decls_by_qual[cand_qual], mod_name, bindings)
+        head = rem[0]
+        if head in bindings and bindings[head] != sym:
+            redirected = bindings[head] if len(rem) == 1 else f"{bindings[head]}.{'.'.join(rem[1:])}"
+            return _resolve_external_ast_class(redirected, roots, roots_key, depth=depth + 1)
+    return None
+
+
+def _decl_carries_registration_ast(
+    qual: str,
+    decl: StaticClassDeclaration,
+    mod_name: str,
+    bindings: Mapping[str, str],
+    roots: tuple[Path, ...],
+    roots_key: tuple[str, ...],
+    *,
+    meta_depth: int = 0,
+) -> bool:
+    if _short_symbol(qual) in _REGISTRATION_SHORT_NAMES:
+        return True
+    if decl.class_keywords:
+        return True
+    if any(m.name == "__init_subclass__" for m in decl.members):
+        return True
+    if decl.explicit_metaclass and meta_depth <= 4:
+        m_clean = decl.explicit_metaclass.split("[", 1)[0].strip()
+        if _short_symbol(m_clean) in _REGISTRATION_SHORT_NAMES:
+            return True
+        m_sym = bindings.get(m_clean, f"{mod_name}.{m_clean}" if "." not in m_clean else m_clean)
+        resolved_meta = _resolve_external_ast_class(m_sym, roots, roots_key)
+        if resolved_meta is not None:
+            mq, mdecl, mmod, mbind = resolved_meta
+            if _decl_carries_registration_ast(
+                mq, mdecl, mmod, mbind, roots, roots_key, meta_depth=meta_depth + 1
+            ):
+                return True
+            for mb in mdecl.base_exprs:
+                mb_clean = mb.split("[", 1)[0].strip()
+                if _short_symbol(mb_clean) in _REGISTRATION_SHORT_NAMES:
+                    return True
+                mb_sym = mbind.get(mb_clean, f"{mmod}.{mb_clean}" if "." not in mb_clean else mb_clean)
+                sub_meta = _resolve_external_ast_class(mb_sym, roots, roots_key)
+                if sub_meta is not None and _decl_carries_registration_ast(
+                    sub_meta[0], sub_meta[1], sub_meta[2], sub_meta[3], roots, roots_key, meta_depth=meta_depth + 1
+                ):
+                    return True
+    return False
+
+
+def _lookup_safe_external_mro(
+    target_sym: str,
+    roots: tuple[Path, ...],
+    roots_key: tuple[str, ...],
+) -> tuple[tuple[str, ...], frozenset[str]] | None:
+    mkey = (roots_key, target_sym)
+    if mkey in _EXTERNAL_MRO_MEMO:
+        return _EXTERNAL_MRO_MEMO[mkey]
+    if "." not in target_sym:
+        _EXTERNAL_MRO_MEMO[mkey] = None
+        return None
+
+    # 1. Pure-AST resolution across VIRTUAL_ENV & site-packages (zero runtime imports)
+    ast_hit = _resolve_external_ast_class(target_sym, roots, roots_key)
+    if ast_hit is not None:
+        chain: list[str] = [target_sym]
+        reg_set: set[str] = set()
+        queue: list[tuple[str, StaticClassDeclaration, str, Mapping[str, str]]] = [ast_hit]
+        visited: set[str] = set()
+        while queue:
+            cur_qual, cur_decl, cur_mod, cur_bind = queue.pop(0)
+            if cur_qual in visited:
+                continue
+            visited.add(cur_qual)
+            if cur_qual not in chain:
+                chain.append(cur_qual)
+            has_reg = _decl_carries_registration_ast(
+                cur_qual, cur_decl, cur_mod, cur_bind, roots, roots_key
+            )
+            for b_expr in cur_decl.base_exprs:
+                b_clean = b_expr.split("[", 1)[0].strip()
+                if not b_clean or b_clean == "object":
+                    continue
+                if _short_symbol(b_clean) in _REGISTRATION_SHORT_NAMES:
+                    has_reg = True
+                b_sym = cur_bind.get(
+                    b_clean,
+                    f"{cur_mod}.{b_clean}" if "." not in b_clean else b_clean,
+                )
+                b_hit = _resolve_external_ast_class(b_sym, roots, roots_key)
+                if b_hit is not None:
+                    queue.append(b_hit)
+                elif b_sym not in chain:
+                    chain.append(b_sym)
+            if has_reg:
+                reg_set.add(cur_qual)
+                if cur_qual == ast_hit[0]:
+                    reg_set.add(target_sym)
+        if any(r in visited for r in reg_set):
+            reg_set.add(target_sym)
+            reg_set.add(ast_hit[0])
+        chain.append("object")
+        out = (tuple(dict.fromkeys(chain)), frozenset(reg_set))
+        _EXTERNAL_MRO_MEMO[mkey] = out
+        return out
+
+    # 2. Safe stdlib / foundational fallback
     mod_name, attr_name = target_sym.rsplit(".", 1)
     top_pkg = mod_name.split(".", 1)[0]
     if (
@@ -2011,35 +2211,49 @@ def _lookup_safe_external_mro(target_sym: str) -> tuple[str, ...] | None:
         and top_pkg not in _SAFE_EXTERNAL_MRO_MODULES
         and mod_name not in sys.modules
     ):
-        _EXTERNAL_MRO_MEMO[target_sym] = None
+        _EXTERNAL_MRO_MEMO[mkey] = None
         return None
     try:
         mod_obj = sys.modules.get(mod_name) or importlib.import_module(mod_name)
         cls_obj = getattr(mod_obj, attr_name, None)
     except (ImportError, AttributeError, TypeError, ValueError, OSError):
-        _EXTERNAL_MRO_MEMO[target_sym] = None
+        _EXTERNAL_MRO_MEMO[mkey] = None
         return None
     if not isinstance(cls_obj, type):
-        _EXTERNAL_MRO_MEMO[target_sym] = None
+        _EXTERNAL_MRO_MEMO[mkey] = None
         return None
-    chain: list[str] = []
+    rt_chain: list[str] = []
+    rt_regs: set[str] = set()
     for anc in cls_obj.__mro__:
         if anc is object:
-            chain.append("object")
-        elif anc.__module__ == "builtins":
-            chain.append(anc.__qualname__)
-        else:
-            chain.append(f"{anc.__module__}.{anc.__qualname__}")
-    res = tuple(dict.fromkeys([target_sym, *chain]))
-    _EXTERNAL_MRO_MEMO[target_sym] = res
-    return res
+            rt_chain.append("object")
+            continue
+        anc_name = anc.__qualname__ if anc.__module__ == "builtins" else f"{anc.__module__}.{anc.__qualname__}"
+        rt_chain.append(anc_name)
+        has_reg_meta = any(
+            m.__name__ in ("AutoRegisterMeta", "DeclaredFamily")
+            for m in type(anc).__mro__
+        )
+        has_custom_hook = "__init_subclass__" in anc.__dict__ and anc is not object
+        if has_reg_meta or has_custom_hook:
+            rt_regs.add(anc_name)
+            if anc is cls_obj:
+                rt_regs.add(target_sym)
+    out_rt = (tuple(dict.fromkeys([target_sym, *rt_chain])), frozenset(rt_regs))
+    _EXTERNAL_MRO_MEMO[mkey] = out_rt
+    return out_rt
 
 
 def _discover_external_mros(
     modules: Sequence[ParsedModule],
     first_party_quals: frozenset[str],
-) -> dict[str, tuple[str, ...]]:
+    *,
+    primary_root: Path | None = None,
+) -> tuple[dict[str, tuple[str, ...]], frozenset[str]]:
+    roots = _collect_external_search_roots(primary_root)
+    roots_key = tuple(str(r) for r in roots)
     ext_mros: dict[str, tuple[str, ...]] = {}
+    reg_acc: set[str] = set()
     for mod in modules:
         for decl in mod.declarations:
             for b_expr in decl.base_exprs:
@@ -2047,10 +2261,11 @@ def _discover_external_mros(
                 target = mod.import_bindings.get(clean, clean)
                 if not target or target in first_party_quals or target in ext_mros:
                     continue
-                mro_seq = _lookup_safe_external_mro(target)
-                if mro_seq is not None:
-                    ext_mros[target] = mro_seq
-    return ext_mros
+                hit = _lookup_safe_external_mro(target, roots, roots_key)
+                if hit is not None:
+                    ext_mros[target] = hit[0]
+                    reg_acc.update(hit[1])
+    return ext_mros, frozenset(reg_acc)
 
 
 def _resolve_static_class_graph_fault_tolerant(
@@ -2058,6 +2273,7 @@ def _resolve_static_class_graph_fault_tolerant(
     *,
     base_resolver: Mapping[tuple[str, str], str],
     external_mros: Mapping[str, Sequence[str]],
+    external_registration_bases: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, StaticResolvedClass], frozenset[str]]:
     try:
         return (
@@ -2065,6 +2281,7 @@ def _resolve_static_class_graph_fault_tolerant(
                 declarations,
                 base_resolver=base_resolver,
                 external_mros=external_mros,
+                external_registration_bases=external_registration_bases,
             ),
             frozenset(),
         )
@@ -2078,6 +2295,7 @@ def _resolve_static_class_graph_fault_tolerant(
                         sanitized,
                         base_resolver=base_resolver,
                         external_mros=external_mros,
+                        external_registration_bases=external_registration_bases,
                     ),
                     frozenset(culprits),
                 )
@@ -2426,8 +2644,10 @@ class ProgramGraph:
                 self.functions_by_qualname[fn.qualname] = (mod, fn)
                 self.functions_by_short_name[fn.name].append((mod, fn))
 
-        self._external_mros: dict[str, tuple[str, ...]] = _discover_external_mros(
-            self.modules, frozenset(self.declarations)
+        self._external_mros: dict[str, tuple[str, ...]]
+        self._external_reg_bases: frozenset[str]
+        self._external_mros, self._external_reg_bases = _discover_external_mros(
+            self.modules, frozenset(self.declarations), primary_root=self.primary_root
         )
         base_resolver = self._build_base_resolver()
         self.resolved_classes, self.preexisting_c3_culprits = (
@@ -2435,6 +2655,7 @@ class ProgramGraph:
                 self.declarations,
                 base_resolver=base_resolver,
                 external_mros=self._external_mros,
+            external_registration_bases=self._external_reg_bases,
             )
         )
 
@@ -2872,6 +3093,7 @@ class ProgramGraph:
             decls_by_qual,
             base_resolver=resolver,
             external_mros=self._external_mros,
+            external_registration_bases=self._external_reg_bases,
         )
         return decls_by_qual, resolved_map
 
