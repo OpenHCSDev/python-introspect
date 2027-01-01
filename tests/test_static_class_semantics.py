@@ -441,3 +441,35 @@ def EvalReceipt(self) -> str:
     assert rec.dataclass_policy.kw_only is True
     assert [m.name for m in rec.members] == ["passed", "count", "summary"]
     assert isinstance(rec.members[2], MethodMember)
+
+
+def test_c3_mro_opaque_external_base_diamond_does_not_false_fail() -> None:
+    """When >=2 unindexed external bases hide an external subclass edge (e.g. VerticalScroll -> DOMNode), resolve_static_class_graph linearizes cleanly while strict declared conflicts still raise InconsistentC3MroError."""
+    import pytest
+
+    from python_introspect.static_class_semantics import InconsistentC3MroError, compute_c3_mro
+
+    parents_of = {
+        "app.CoreObserverDispatch": ("app.CoreObserver", "ext.MroDispatch"),
+        "app.CoreObserver": (),
+        "app.CoreEventReceiver": ("app.CoreObserverDispatch", "ext.DOMNode"),
+        "app.SettingsReader": ("ext.DOMNode",),
+        "app.MroProjection": ("ext.MroDispatch",),
+        "app.HistoryWindow": ("app.SettingsReader", "app.MroProjection", "ext.VerticalScroll"),
+        "app.Window": ("app.CoreEventReceiver", "app.HistoryWindow"),
+    }
+    externals = frozenset({"ext.MroDispatch", "ext.DOMNode", "ext.VerticalScroll"})
+    mro = compute_c3_mro("app.Window", parents_of, opaque_externals=externals)
+    assert mro[0] == "app.Window"
+    assert mro[-1] == "object"
+    assert len(mro) == len(set(mro))
+
+    bad_parents = {
+        "app.X": (),
+        "app.Y": (),
+        "app.A": ("app.X", "app.Y"),
+        "app.B": ("app.Y", "app.X"),
+        "app.C": ("app.A", "app.B"),
+    }
+    with pytest.raises(InconsistentC3MroError):
+        compute_c3_mro("app.C", bad_parents, opaque_externals=externals)
