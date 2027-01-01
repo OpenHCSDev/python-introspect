@@ -76,7 +76,8 @@ from typing_extensions import get_annotations as _get_annotations
 from python_introspect.annotation_types import (
     unwrap_type_alias,
 )
-from python_introspect.choices import AnnotationChoices
+from python_introspect.choices import AnnotationChoices, declared_annotation_choices
+from python_introspect.jsonable import MemberFamily
 from python_introspect.field_label import declared_field_label
 from python_introspect.nominal.json_schema import (
     JsonSchemaValue,
@@ -5199,9 +5200,14 @@ class _FamilyNameDecoder(
     @classmethod
     def from_annotation(
         cls, target: object, args: tuple[object, ...]
-    ) -> ValueDecoder[type[DeclaredFamily]]:
+    ) -> ValueDecoder[object]:
         for bound in _declared_family_class_args(args):
             return _FamilyNameDecoder(target, bound)
+        first_arg = args[0] if args else _UNDECLARED
+        for cls_bound in _nominal_candidates(_is_type, first_arg):
+            choices = declared_annotation_choices(target)
+            if choices is not None:
+                return _TypeChoicesDecoder(target, bound=cls_bound, choices=choices)
         raise UnsupportedFieldType(f"Unsupported JSON type: {target}")
 
     @classmethod
@@ -5223,6 +5229,49 @@ class _FamilyNameDecoder(
         del data
         return FieldCodec.external_decoders(self.bound)
 
+
+
+@dataclass(frozen=True, slots=True)
+class _TypeChoicesDecoder(
+    _StringConstructorDecoder[type[object]],
+    _ChoiceDecoder[type[object]],
+    _OpaqueDecoder[type[object], object],
+):
+    choices: AnnotationChoices = field(kw_only=True)
+
+    def value_schema(self) -> dict[str, JsonValue]:
+        return {
+            "type": "string",
+            "enum": [label for label, _ in self.choices.labelled_choices()],
+        }
+
+    def fits_wire(self, data: object) -> bool:
+        return data.__class__ is str and any(
+            label == data for label, _ in self.choices.labelled_choices()
+        )
+
+    def encode(self, value: object) -> str:
+        if not self.accepts_value(value) or value not in self.choices.choices():
+            raise MalformedRecord(
+                f"Expected concrete {self.bound.__qualname__} class, received {value!r}"
+            )
+        return self.choices.label(value)
+
+    def editor_choices(self) -> tuple[tuple[str, object], ...]:
+        return tuple((label, label) for label, _ in self.choices.labelled_choices())
+
+    def decode(self, data: object) -> type[object]:
+        if data.__class__ is not str:
+            raise MalformedRecord(
+                f"Expected {self.bound.__qualname__} class name, received {type(data).__name__}"
+            )
+        try:
+            resolved = self.choices.choice_for_label(data)
+        except ValueError as exc:
+            raise MalformedRecord(str(exc)) from exc
+        if not _is_type(resolved):
+            raise MalformedRecord(f"Choice {data!r} did not resolve to a class")
+        return resolved
 
 @dataclass(frozen=True, slots=True)
 class _LiteralDecoder(_ChoiceDecoder[_ValT_co], ValueDecoder[_ValT_co]):
@@ -6681,6 +6730,92 @@ class _OmittedValueDecoder(ValueDecoder[OmittedWireValue]):
         raise MalformedRecord(f"{self.target.__name__} is an omitted field, not a JSON value")
 
 
+@dataclass(frozen=True, slots=True)
+class _MemberFamilyRecordDecoder(_SharedValueEncoder[object], _ContextDecoder[object]):
+    """Tagged ``{member_tag: member_fields}`` codec for ``MemberFamily`` dataclass hierarchies."""
+
+    target: object
+    family: MemberFamily
+
+    def value_schema(self) -> dict[str, JsonValue]:
+        variants: list[dict[str, JsonValue]] = [
+            {
+                "type": "object",
+                "properties": {
+                    self.family.tag_of(member): _member_decoders[member].value_schema()
+                },
+                "required": [self.family.tag_of(member)],
+                "additionalProperties": False,
+            }
+            for member in self.family.members()
+        ]
+        if len(variants) == 1:
+            return variants[0]
+        return FieldCodec.alternatives_schema("oneOf", variants)
+
+    def fits_wire(self, data: object) -> bool:
+        if not _is_dict(data) or len(data) != 1:
+            return False
+        raw_tag = next(iter(data))
+        if not _is_str(raw_tag):
+            return False
+        return any(self.family.tag_of(member) == raw_tag for member in self.family.members())
+
+    def accepts_value(self, value: object) -> bool:
+        return any(isinstance(value, member) for member in self.family.members())
+
+    def encode_shared(self, value: object, encoding: ValueEncoding) -> dict[str, object]:
+        if not self.accepts_value(value):
+            raise MalformedRecord(
+                f"Expected {self.family.name}, received {value.__class__.__name__}"
+            )
+        tag = self.family.tag_of(type(value))
+        return {tag: encoding.encode(_member_decoders[type(value)], value)}
+
+    def decode_bound(self, data: object, context: Mapping[str, object]) -> object:
+        if not _is_dict(data) or len(data) != 1:
+            raise MalformedRecord(
+                f"Expected single-key tagged {self.family.name} object, received {type(data).__name__}"
+            )
+        raw_tag, payload = next(iter(data.items()))
+        if not _is_str(raw_tag):
+            raise MalformedRecord(f"Expected string tag for {self.family.name}")
+        try:
+            member_cls = self.family.member_tagged(raw_tag)
+        except ValueError as exc:
+            raise MalformedRecord(str(exc)) from exc
+        decoded = _member_decoders[member_cls].decode_bound(payload, context)
+        self._enforce_constraints(decoded)
+        return decoded
+
+    def compared(self, value: object) -> object:
+        return (type(value), _member_decoders[type(value)].compared(value))
+
+    def compile_comparison(self, compiled: set[object]) -> None:
+        for member in self.family.members():
+            _member_decoders[member].compile_comparison(compiled)
+
+    def field_paths(self, key: str, seen: set[type]) -> tuple[tuple[str, ...], ...]:
+        return tuple(
+            path
+            for member in self.family.members()
+            for path in _member_decoders[member].field_paths(key, seen)
+        )
+
+
+def _resolve_dataclass_member_family(target: object) -> MemberFamily | None:
+    if _is_family_class(target):
+        return None
+
+    family = MemberFamily.declared_by(target)
+    if family is None:
+        return None
+    members = family.members()
+    if not members or not all(is_dataclass(m) for m in members):
+        return None
+    return family
+
+
 class _MemberDecoders(dict[object, ValueDecoder[object]]):
     def __missing__(self, target: object) -> ValueDecoder[object]:
         decoder: ValueDecoder[object]
@@ -6688,6 +6823,8 @@ class _MemberDecoders(dict[object, ValueDecoder[object]]):
             decoder = _OmittedValueDecoder(target)
         elif _is_pydantic_model_class(target):
             decoder = _PydanticDecoder(target)
+        elif (member_family := _resolve_dataclass_member_family(target)) is not None:
+            decoder = _MemberFamilyRecordDecoder(target, member_family)
         elif _is_type(target) and is_dataclass(target):
             decoder = _RecordDecoder(target)
         else:

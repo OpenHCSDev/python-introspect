@@ -536,6 +536,55 @@ def _jsonable_scalar(value) -> JsonValue:
     return value
 
 
+
+@dataclass(frozen=True)
+class SubclassTypeChoices(AnnotationChoices):
+    """Finite class choices for ``type[T]`` annotations outside ``AutoRegisterMeta``."""
+
+    family_root: type
+
+    def choices(self) -> tuple[object, ...]:
+        concrete = ConcreteSubclasses(self.family_root).members()
+        if concrete:
+            return concrete
+        if not inspect.isabstract(self.family_root):
+            return (self.family_root,)
+        return ()
+
+    def label(self, choice: object) -> str:
+        if isinstance(choice, type):
+            return choice.__qualname__
+        return str(choice)
+
+    def __get_pydantic_core_schema__(self, source_type, handler):
+        del source_type, handler
+        core_schema = sys.modules["pydantic_core"].core_schema
+        by_label = {self.label(c): c for c in self.choices() if isinstance(c, type)}
+
+        def validate_cls(value: object) -> type:
+            if isinstance(value, type):
+                if issubclass(value, self.family_root) and not inspect.isabstract(value):
+                    return value
+                raise ValueError(f"{value!r} is not a concrete {self.family_root.__qualname__}.")
+            if isinstance(value, str) and value in by_label:
+                return by_label[value]
+            raise ValueError(
+                f"{value!r} is not one of {sorted(by_label)} for {self.family_root.__qualname__}."
+            )
+
+        return core_schema.no_info_plain_validator_function(
+            validate_cls,
+            ref=f"{self.family_root.__module__}.{self.family_root.__qualname__}:type",
+            json_schema_input_schema=core_schema.literal_schema(list(by_label)),
+            serialization=core_schema.plain_serializer_function_ser_schema(self.label),
+        )
+
+
+@type_annotation_choices.register(type)
+def _plain_class_type_choices(target: type) -> AnnotationChoices:
+    return SubclassTypeChoices(target)
+
+
 @type_annotation_choices.register(AutoRegisterMeta)
 def _registered_family_type_choices(target: AutoRegisterMeta) -> AnnotationChoices:
     return RegisteredClassChoices(target)

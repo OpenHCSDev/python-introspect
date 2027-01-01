@@ -2518,6 +2518,7 @@ def resolve_static_class_graph(
     *,
     base_resolver: Mapping[tuple[str, str], str] = {},
     external_mros: Mapping[str, Sequence[str]] = {},
+    external_registration_bases: frozenset[str] = frozenset(),
 ) -> dict[str, StaticResolvedClass]:
     """Resolve full C3 MROs and CPython class-creation invariants across ``declarations``."""
     by_simple_in_module: dict[tuple[str, str], str] = {}
@@ -2612,6 +2613,8 @@ def resolve_static_class_graph(
             if _short_symbol(anc) in _REGISTRATION_SHORT_NAMES:
                 reg_reasons.append(f"inherits({anc})")
             if anc not in declarations:
+                if anc in external_registration_bases:
+                    reg_reasons.append(f"external_registration({anc})")
                 if _short_symbol(anc) not in _PRIMITIVE_SLOTTED_BUILTINS:
                     provides_dict = True
                 continue
