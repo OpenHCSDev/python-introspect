@@ -9,7 +9,7 @@ Extensibility:
     type resolution for framework-specific types (lazy configs, proxies, etc.)
 """
 
-__version__ = "0.7.3"
+__version__ = "0.7.4"
 
 from python_introspect.field_label import DeclaredDisplayLabel, FieldLabel, declared_field_label
 
@@ -119,6 +119,7 @@ from .static_class_semantics import (
     compute_c3_mro,
     extract_module_class_declarations,
     extract_module_import_bindings,
+    extract_module_lazy_export_bindings,
     resolve_static_class_graph,
     verify_class_quotient_soundness,
 )
@@ -224,6 +225,7 @@ __all__ = [
     "exported_public_names",
     "extract_module_class_declarations",
     "extract_module_import_bindings",
+    "extract_module_lazy_export_bindings",
     "get_enum_from_list",
     "is_declared_public_name",
     "is_enableable",

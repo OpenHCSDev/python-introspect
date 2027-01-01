@@ -2052,6 +2052,157 @@ def _resolve_relative_module(
     return ".".join(prefix)
 
 
+
+class _StringLiteralReader(MroDispatch):
+    """Extract string constant values from AST expressions without isinstance branches."""
+
+    @handles(ast.Constant)
+    def _on_constant(self, node: ast.Constant, out: list[str]) -> object:
+        val = node.value
+        if isinstance(val, str) and val:
+            out.append(val)
+        return MroDispatch.DISCARD
+
+    def read_str(self, node: ast.expr | None) -> str:
+        if node is None:
+            return ""
+        out: list[str] = []
+        self.dispatch_sync(node, out)
+        return out[0] if out else ""
+
+
+_STR_READER = _StringLiteralReader()
+
+
+class _StringSequenceReader(MroDispatch):
+    """Extract tuples of string literals from list/tuple/set AST expressions."""
+
+    @handles(ast.Tuple)
+    def _on_tuple(self, node: ast.Tuple, out: list[str]) -> object:
+        for elt in node.elts:
+            _STR_READER.dispatch_sync(elt, out)
+        return MroDispatch.DISCARD
+
+    @handles(ast.List)
+    def _on_list(self, node: ast.List, out: list[str]) -> object:
+        for elt in node.elts:
+            _STR_READER.dispatch_sync(elt, out)
+        return MroDispatch.DISCARD
+
+    @handles(ast.Set)
+    def _on_set(self, node: ast.Set, out: list[str]) -> object:
+        for elt in node.elts:
+            _STR_READER.dispatch_sync(elt, out)
+        return MroDispatch.DISCARD
+
+    def read_items(self, node: ast.expr | None) -> tuple[str, ...]:
+        if node is None:
+            return ()
+        out: list[str] = []
+        self.dispatch_sync(node, out)
+        return tuple(out)
+
+
+_STR_SEQ_READER = _StringSequenceReader()
+
+
+class _LazyExportsDictReader(MroDispatch):
+    """Extract ``{owner_module: (symbol, ...)}`` mappings from ``lazy_exports`` AST dicts."""
+
+    @handles(ast.expr)
+    def _other_expr(
+        self,
+        node: ast.expr,
+        module_name: str,
+        is_package_init: bool,
+        out: dict[str, str],
+    ) -> object:
+        del node, module_name, is_package_init, out
+        return MroDispatch.DISCARD
+
+    @handles(ast.Dict)
+    def _on_dict(
+        self,
+        node: ast.Dict,
+        module_name: str,
+        is_package_init: bool,
+        out: dict[str, str],
+    ) -> object:
+        for k_node, v_node in zip(node.keys, node.values):
+            raw_owner = _STR_READER.read_str(k_node)
+            if not raw_owner:
+                continue
+            level = len(raw_owner) - len(raw_owner.lstrip("."))
+            remainder = raw_owner[level:]
+            resolved_owner = (
+                _resolve_relative_module(module_name, is_package_init, level, remainder)
+                if level > 0
+                else raw_owner
+            )
+            for sym in _STR_SEQ_READER.read_items(v_node):
+                out[sym] = f"{resolved_owner}.{sym}" if resolved_owner else sym
+        return MroDispatch.DISCARD
+
+
+_LAZY_DICT_READER = _LazyExportsDictReader()
+_COLLECTION_WRAPPER_CALLEES: frozenset[str] = frozenset({"list", "tuple", "set", "frozenset"})
+
+
+class _LazyExportsCallScanner(MroDispatch):
+    """Locate ``lazy_exports(globals(), {...})`` calls directly or inside list/tuple wrappers."""
+
+    @handles(ast.expr)
+    def _other_expr(
+        self,
+        node: ast.expr,
+        module_name: str,
+        is_package_init: bool,
+        out: dict[str, str],
+    ) -> object:
+        del node, module_name, is_package_init, out
+        return MroDispatch.DISCARD
+
+    @handles(ast.Call)
+    def _on_call(
+        self,
+        node: ast.Call,
+        module_name: str,
+        is_package_init: bool,
+        out: dict[str, str],
+    ) -> object:
+        callee = _short_symbol(ast.unparse(node.func))
+        if callee in _COLLECTION_WRAPPER_CALLEES and len(node.args) == 1:
+            self.dispatch_sync(node.args[0], module_name, is_package_init, out)
+            return MroDispatch.DISCARD
+        if callee == "lazy_exports":
+            dict_arg: ast.expr | None = node.args[1] if len(node.args) >= 2 else None
+            if dict_arg is None:
+                for kw in node.keywords:
+                    if kw.arg == "exports":
+                        dict_arg = kw.value
+                        break
+            if dict_arg is not None:
+                _LAZY_DICT_READER.dispatch_sync(dict_arg, module_name, is_package_init, out)
+        return MroDispatch.DISCARD
+
+
+_LAZY_EXPORTS_SCANNER = _LazyExportsCallScanner()
+
+
+def extract_module_lazy_export_bindings(
+    expr: ast.expr | None,
+    *,
+    module_name: str,
+    is_package_init: bool = False,
+) -> dict[str, str]:
+    """Extract ``{exported_name: qualified_target}`` from a ``lazy_exports(...)`` AST expression."""
+    if expr is None:
+        return {}
+    out: dict[str, str] = {}
+    _LAZY_EXPORTS_SCANNER.dispatch_sync(expr, module_name, is_package_init, out)
+    return out
+
+
 class _ImportBindingScanner(MroDispatch):
     """Extract top-level and package ``__init__.py`` ``TYPE_CHECKING`` re-export bindings."""
 
@@ -2112,6 +2263,57 @@ class _ImportBindingScanner(MroDispatch):
         if is_package_init and _short_symbol(ast.unparse(stmt.test)) == "TYPE_CHECKING":
             for inner in stmt.body:
                 self.dispatch_sync(inner, module_name, is_package_init, bindings)
+        return MroDispatch.DISCARD
+
+    @handles(ast.Assign)
+    def _on_assign(
+        self,
+        stmt: ast.Assign,
+        module_name: str,
+        is_package_init: bool,
+        bindings: dict[str, str],
+    ) -> object:
+        bindings.update(
+            extract_module_lazy_export_bindings(
+                stmt.value,
+                module_name=module_name,
+                is_package_init=is_package_init,
+            )
+        )
+        return MroDispatch.DISCARD
+
+    @handles(ast.AnnAssign)
+    def _on_ann_assign(
+        self,
+        stmt: ast.AnnAssign,
+        module_name: str,
+        is_package_init: bool,
+        bindings: dict[str, str],
+    ) -> object:
+        bindings.update(
+            extract_module_lazy_export_bindings(
+                stmt.value,
+                module_name=module_name,
+                is_package_init=is_package_init,
+            )
+        )
+        return MroDispatch.DISCARD
+
+    @handles(ast.Expr)
+    def _on_expr(
+        self,
+        stmt: ast.Expr,
+        module_name: str,
+        is_package_init: bool,
+        bindings: dict[str, str],
+    ) -> object:
+        bindings.update(
+            extract_module_lazy_export_bindings(
+                stmt.value,
+                module_name=module_name,
+                is_package_init=is_package_init,
+            )
+        )
         return MroDispatch.DISCARD
 
 
@@ -2559,6 +2761,7 @@ __all__ = [
     "compute_c3_mro",
     "extract_module_class_declarations",
     "extract_module_import_bindings",
+    "extract_module_lazy_export_bindings",
     "resolve_static_class_graph",
     "verify_class_quotient_soundness",
 ]
