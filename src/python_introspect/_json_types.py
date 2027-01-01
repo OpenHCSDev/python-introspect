@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, ForwardRef, TypeAlias
+from collections.abc import Mapping, Sequence
 from typing_extensions import TypeAliasType
 
 JsonScalarValue: TypeAlias = str | int | float | bool | None
@@ -23,3 +24,9 @@ else:
     )
     JsonValue = TypeAliasType("JsonValue", _JSON_VALUE_UNION)
 JsonObject: TypeAlias = Mapping[str, JsonValue]
+
+JsonSchemaValue: TypeAlias = (
+    JsonScalarValue
+    | Sequence["JsonSchemaValue"]
+    | Mapping[str, "JsonSchemaValue"]
+)

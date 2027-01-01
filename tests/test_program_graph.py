@@ -1,0 +1,117 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from python_introspect.program_graph import ProgramGraph, StrataPolicy
+
+
+def test_program_graph_reachability_ignores_type_checking_and_dot_dirs(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        """
+[project]
+name = "sample-pkg"
+version = "0.1.0"
+
+[tool.python-introspect.strata.core]
+modules = ["sample_pkg.core"]
+
+[tool.python-introspect.strata.app]
+modules = ["sample_pkg.app"]
+allows = ["core"]
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    pkg = tmp_path / "sample_pkg"
+    (pkg / "core").mkdir(parents=True)
+    (pkg / "app").mkdir(parents=True)
+    (pkg / "__init__.py").write_text("from sample_pkg.core.api import helper\n__all__ = ['helper']\n", encoding="utf-8")
+    (pkg / "core" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "core" / "api.py").write_text(
+        """
+from typing import TYPE_CHECKING
+import json
+
+if TYPE_CHECKING:
+    import numpy as np
+
+def helper() -> str:
+    return json.dumps({"ok": True})
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    (pkg / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "app" / "main.py").write_text(
+        "from sample_pkg import helper\n\ndef run() -> str:\n    return helper()\n",
+        encoding="utf-8",
+    )
+    # Hidden dot-directory must be excluded from discovery (#158553)
+    scratch = tmp_path / ".scratch"
+    scratch.mkdir()
+    (scratch / "bad.py").write_text("class ShouldNotBeIndexed:\n    pass\n", encoding="utf-8")
+
+    policy = StrataPolicy.from_pyproject(tmp_path)
+    assert [s.name for s in policy.strata] == ["core", "app"]
+
+    graph = ProgramGraph.build(tmp_path)
+    assert "bad.ShouldNotBeIndexed" not in graph.declarations
+    assert graph.top_level_import_reaches("sample_pkg.app.main", "sample_pkg.core.api")
+    assert graph.shortest_top_level_import_path("sample_pkg.app.main", frozenset({"json"})) == (
+        "sample_pkg.app.main",
+        "sample_pkg",
+        "sample_pkg.core.api",
+        "json",
+    )
+    assert graph.shortest_top_level_import_path("sample_pkg.app.main", frozenset({"numpy"})) == ()
+    assert graph.resolve_symbol("sample_pkg.app.main", "helper") == "sample_pkg.core.api.helper"
+
+
+def test_program_graph_ancestor_affix_and_class_value_leaves(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'pkg'\nversion = '0.1.0'\n", encoding="utf-8")
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "families.py").write_text(
+        """
+from external_lib import ExternalDeclaredBase
+
+class PollScope(ExternalDeclaredBase, declared_name=None):
+    pass
+
+class PollView(PollScope, affix="PollView", declared_name=None):
+    pass
+
+class OverviewPollView(PollView):
+    pass
+
+class AxisKey(ExternalDeclaredBase):
+    pass
+
+class ChannelAxis(AxisKey):
+    pass
+
+class TimeAxis(AxisKey):
+    pass
+
+REQUIRED_AXES = (ChannelAxis, TimeAxis)
+
+class RowEntry(ExternalDeclaredBase, affix="RowEntry", declared_name=None):
+    pass
+
+class AlphaRowEntry(RowEntry):
+    label = "alpha"
+
+class BetaRowEntry(RowEntry):
+    label = "beta"
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    graph = ProgramGraph.build(tmp_path)
+    assert graph.is_live_registration_tree("pkg.families.OverviewPollView")
+    data_clusters = {c.anchor_qualname: c.member_qualnames for c in graph.compute_data_leaf_families()}
+    # Referenced class-value nominal keys (ChannelAxis, TimeAxis) are excluded, while zero-ref dict-row leaves remain candidates
+    assert "pkg.families.AxisKey" not in data_clusters
+    assert "pkg.families.RowEntry" in data_clusters
