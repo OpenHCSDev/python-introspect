@@ -19,7 +19,7 @@ class JsonSchemaOwner:
     __slots__ = ()
 
     @classmethod
-    def schema(cls) -> Mapping[str, JsonSchemaValue]:
+    def schema(cls) -> dict[str, JsonValue]:
         raise TypeError(f"{cls.__name__} declares no JSON schema")
 
 
@@ -31,7 +31,7 @@ class JsonScalar(JsonSchemaOwner):
     json_type: ClassVar[str]
 
     @classmethod
-    def schema(cls) -> Mapping[str, JsonSchemaValue]:
+    def schema(cls) -> dict[str, JsonValue]:
         return {"type": cls.json_type}
 
 
