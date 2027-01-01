@@ -544,14 +544,12 @@ class SubclassTypeChoices(AnnotationChoices):
     family_root: type
 
     def choices(self) -> tuple[object, ...]:
-        if self.family_root in (object, type):
+        root_top_module = self.family_root.__module__.split(".", 1)[0]
+        if root_top_module in sys.stdlib_module_names or issubclass(
+            self.family_root, BaseException
+        ):
             return ()
-        concrete = ConcreteSubclasses(self.family_root).members()
-        if concrete:
-            return concrete
-        if not inspect.isabstract(self.family_root):
-            return (self.family_root,)
-        return ()
+        return ConcreteSubclasses(self.family_root).members()
 
     def label(self, choice: object) -> str:
         if isinstance(choice, type):
@@ -584,9 +582,13 @@ class SubclassTypeChoices(AnnotationChoices):
 
 @type_annotation_choices.register(type)
 def _plain_class_type_choices(target: type) -> AnnotationChoices | None:
-    if target in (object, type):
+    top_module = target.__module__.split(".", 1)[0]
+    if top_module in sys.stdlib_module_names or issubclass(target, BaseException):
         return None
-    return SubclassTypeChoices(target)
+    choices = SubclassTypeChoices(target)
+    if not inspect.isabstract(target) and not choices.choices():
+        return None
+    return choices
 
 
 @type_annotation_choices.register(AutoRegisterMeta)
