@@ -24,6 +24,7 @@ from .static_class_semantics import (
     StaticResolvedClass,
     extract_module_class_declarations,
     extract_module_import_bindings,
+    extract_module_lazy_export_bindings,
     resolve_static_class_graph,
     verify_class_quotient_soundness,
 )
@@ -1563,9 +1564,22 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
     ) -> None:
         if value is None or self._class_stack or self._func_stack:
             return
+        lazy_map = extract_module_lazy_export_bindings(
+            value,
+            module_name=self.module_name,
+            is_package_init=self.is_package_init,
+        )
+        if lazy_map:
+            for target_fqn in lazy_map.values():
+                owner_mod = target_fqn.rpartition(".")[0]
+                if owner_mod:
+                    self.imported_modules.add(owner_mod)
         if len(targets) == 1 and isinstance(targets[0], ast.Name):
             tname = targets[0].id
-            if tname == "__all__" and isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+            if tname == "__all__" and lazy_map:
+                self.has_explicit_all = True
+                self.explicit_all.update(lazy_map.keys())
+            elif tname == "__all__" and isinstance(value, (ast.List, ast.Tuple, ast.Set)):
                 self.has_explicit_all = True
                 for elt in value.elts:
                     if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
@@ -1588,6 +1602,19 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
                             related_symbols=tuple(class_keys),
                         )
                     )
+
+    def visit_Expr(self, node: ast.Expr) -> None:
+        if not self._class_stack and not self._func_stack:
+            lazy_map = extract_module_lazy_export_bindings(
+                node.value,
+                module_name=self.module_name,
+                is_package_init=self.is_package_init,
+            )
+            for target_fqn in lazy_map.values():
+                owner_mod = target_fqn.rpartition(".")[0]
+                if owner_mod:
+                    self.imported_modules.add(owner_mod)
+        self.generic_visit(node)
 
     def visit_Constant(self, node: ast.Constant) -> None:
         if self._annotation_depth > 0 and isinstance(node.value, str) and node.value.strip():
