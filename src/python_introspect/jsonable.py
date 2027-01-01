@@ -427,11 +427,11 @@ class ConcreteSubclasses(MemberFamily):
 
     def members(self) -> tuple[type, ...]:
         found: dict[type, None] = {}
-        pending = list(self.base.__subclasses__())
+        pending = list(type.__subclasses__(self.base))
         all_seen = list(pending)
         while pending:
             subclass = pending.pop(0)
-            children = subclass.__subclasses__()
+            children = type.__subclasses__(subclass)
             pending.extend(children)
             all_seen.extend(children)
             if not inspect.isabstract(subclass) and not _is_superseded_ghost_subclass(
@@ -544,6 +544,8 @@ class SubclassTypeChoices(AnnotationChoices):
     family_root: type
 
     def choices(self) -> tuple[object, ...]:
+        if self.family_root in (object, type):
+            return ()
         concrete = ConcreteSubclasses(self.family_root).members()
         if concrete:
             return concrete
@@ -581,7 +583,9 @@ class SubclassTypeChoices(AnnotationChoices):
 
 
 @type_annotation_choices.register(type)
-def _plain_class_type_choices(target: type) -> AnnotationChoices:
+def _plain_class_type_choices(target: type) -> AnnotationChoices | None:
+    if target in (object, type):
+        return None
     return SubclassTypeChoices(target)
 
 
