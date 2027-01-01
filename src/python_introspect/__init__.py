@@ -9,7 +9,7 @@ Extensibility:
     type resolution for framework-specific types (lazy configs, proxies, etc.)
 """
 
-__version__ = "0.6.4"
+__version__ = "0.7.0"
 
 from python_introspect.field_label import DeclaredDisplayLabel, FieldLabel, declared_field_label
 
@@ -80,6 +80,21 @@ from .signature_analyzer import (
     set_signature_analysis_target,
     signature_analysis_target,
 )
+from .program_graph import (
+    AstPatternSite,
+    CapabilityKey,
+    ClassCompressionCluster,
+    FunctionFact,
+    ParsedModule,
+    ProgramGraph,
+    RemovableClassLedger,
+    SharedCapabilityBundle,
+    StrataPolicy,
+    StratumSpec,
+    TypedAttributeSite,
+    TypeSwitchSite,
+    is_zero_arg_constant_method,
+)
 from .static_class_semantics import (
     NON_DATACLASS_POLICY,
     UNSLOTTED_LAYOUT,
@@ -122,6 +137,19 @@ from .validation import (
 )
 
 __all__ = [
+    "is_zero_arg_constant_method",
+    "TypeSwitchSite",
+    "TypedAttributeSite",
+    "StratumSpec",
+    "StrataPolicy",
+    "SharedCapabilityBundle",
+    "RemovableClassLedger",
+    "ProgramGraph",
+    "ParsedModule",
+    "FunctionFact",
+    "ClassCompressionCluster",
+    "CapabilityKey",
+    "AstPatternSite",
     # Static CPython class semantics
     "NON_DATACLASS_POLICY",
     "UNSLOTTED_LAYOUT",
