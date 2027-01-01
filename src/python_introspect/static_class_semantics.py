@@ -2183,8 +2183,8 @@ def compute_c3_mro(
                         f"Cannot create a consistent C3 method resolution order for {symbol!r}"
                     )
                 chosen = next(
-                    (seq[0] for seq in non_empty if seq[0] not in ext_syms),
-                    non_empty[0][0],
+                    (seq[0] for seq in non_empty if seq[0] != "object" and seq[0] not in ext_syms),
+                    next((seq[0] for seq in non_empty if seq[0] != "object"), "object"),
                 )
                 if chosen not in merged:
                     merged.append(chosen)
