@@ -130,3 +130,17 @@ def test_program_graph_pure_ast_venv_external_metaclass_registration(
     graph = ProgramGraph.build(app_repo, subtrees=(pkg,))
     assert graph.resolved_classes["my_app.domain.MolecularDocking"].has_registration_contract
     assert graph.resolved_classes["my_app.domain.MolecularDocking.Complex"].has_registration_contract
+
+
+def test_bare_type_and_object_family_root_do_not_enumerate_universe_or_crash_on_metaclasses() -> None:
+    from python_introspect.choices import declared_annotation_choices, type_annotation_choices
+    from python_introspect.jsonable import ConcreteSubclasses, SubclassTypeChoices
+
+    assert declared_annotation_choices(type) is None
+    assert declared_annotation_choices(type[object]) is None
+    assert declared_annotation_choices(type[type]) is None
+    assert type_annotation_choices(object) is None
+    assert type_annotation_choices(type) is None
+    assert SubclassTypeChoices(object).choices() == ()
+    metaclass_children = ConcreteSubclasses(type).members()
+    assert len(metaclass_children) > 0
