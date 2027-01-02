@@ -7,6 +7,7 @@ import hashlib
 import importlib
 import os
 import pickle
+import re
 import sys
 import time
 from collections import Counter, defaultdict, deque
@@ -15,15 +16,28 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from .relation_factorization import (
+    ExactSearchLimitExceeded,
+    ExactSearchLimits,
+    RequiredRelation,
+    extents_are_laminar,
+    factor_laminar_relation,
+    pairwise_crossing_deficit,
+)
+from .shape_anti_unification import (
+    ParameterizedTemplateBundle,
+    compute_parameterized_template_bundles_for_methods,
+)
 from .static_class_semantics import (
     _REGISTRATION_SHORT_NAMES,
-    _short_symbol,
+    AttributeMember,
     FieldMember,
     InconsistentC3MroError,
     MethodMember,
     StaticClassDeclaration,
     StaticMemberDeclaration,
     StaticResolvedClass,
+    _short_symbol,
     extract_module_class_declarations,
     extract_module_import_bindings,
     extract_module_lazy_export_bindings,
@@ -114,7 +128,7 @@ class StrataPolicy:
         return StratumSpec.find_stratum(self.strata, dotted_module)
 
 
-_CACHE_SCHEMA_VERSION = "python-introspect-pg-v2"
+_CACHE_SCHEMA_VERSION = "python-introspect-pg-v7"
 
 
 def default_program_graph_cache_dir() -> Path:
@@ -307,16 +321,26 @@ _BUILTIN_OR_META_ATTRS: frozenset[str] = frozenset(
 _REGISTRY_QUERY_ATTRS: frozenset[str] = frozenset(
     {
         "__registry__",
+        "__subclasses__",
         "_LAWS",
         "_OPERATIONS",
         "_REGISTRY",
         "_VERBS",
+        "_members",
+        "all_members",
         "all_registered",
         "by_key",
+        "choices",
         "create",
         "get_registered",
+        "iter_members",
+        "member_named",
+        "member_or_default",
+        "member_selected",
         "members",
         "members_with",
+        "names",
+        "recorded_member",
         "registered_classes",
         "registered_keys",
         "registered_laws",
@@ -325,6 +349,7 @@ _REGISTRY_QUERY_ATTRS: frozenset[str] = frozenset(
         "registry",
         "resolve",
         "resolve_registered",
+        "sql_choices",
     }
 )
 _SAFE_EXTERNAL_MRO_MODULES: frozenset[str] = frozenset(
@@ -501,6 +526,108 @@ def _is_constant_literal_expr(expr: ast.expr | None) -> bool:
     return False
 
 
+_CAMEL_WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z][a-z0-9]*|[0-9]+")
+_GENERIC_NAME_STOP_TOKENS: frozenset[str] = frozenset(
+    {"ABC", "Abstract", "Base", "Child", "Class", "Impl", "Leaf", "Mixin", "Object"}
+)
+
+
+def split_camel_phrase_tokens(simple_name: str) -> tuple[str, ...]:
+    """Tokenize a CamelCase class name into domain words (preserving digit suffixes like ``Rung1``)."""
+    cleaned = simple_name.lstrip("_")
+    if not cleaned:
+        return ()
+    raw = _CAMEL_WORD_RE.findall(cleaned)
+    merged: list[str] = []
+    for tok in raw:
+        if tok.isdigit() and merged:
+            merged[-1] = merged[-1] + tok
+        else:
+            merged.append(tok)
+    return tuple(merged)
+
+
+def _contains_token_subseq(seq: tuple[str, ...], sub: tuple[str, ...]) -> bool:
+    n_sub = len(sub)
+    if n_sub == 0 or n_sub > len(seq):
+        return False
+    return any(seq[idx : idx + n_sub] == sub for idx in range(len(seq) - n_sub + 1))
+
+
+def _infer_shared_classname_phrase(
+    ext_quals: AbstractSet[str],
+    tokens_by_qual: Mapping[str, tuple[str, ...]],
+    phrase_holder_counts: Mapping[tuple[str, ...], int],
+) -> str:
+    if len(ext_quals) < 2:
+        return ""
+    ordered_quals = sorted(ext_quals)
+    seqs = [tokens_by_qual.get(q, ()) for q in ordered_quals]
+    if any(not s for s in seqs):
+        return ""
+    lead = seqs[0]
+    ext_size = len(ext_quals)
+
+    def _spec(sub: tuple[str, ...]) -> float:
+        denom = max(phrase_holder_counts.get(sub, ext_size), ext_size)
+        return ext_size / denom
+
+    candidates: set[tuple[str, ...]] = set()
+    max_span = min(4, len(lead))
+    for i in range(len(lead)):
+        for span in range(1, max_span + 1):
+            if i + span > len(lead):
+                break
+            sub = lead[i : i + span]
+            if all(t in _GENERIC_NAME_STOP_TOKENS for t in sub):
+                continue
+            if len("".join(sub)) < 4:
+                continue
+            if all(_contains_token_subseq(other, sub) for other in seqs[1:]):
+                candidates.add(sub)
+
+    if not candidates:
+        return ""
+
+    refined: set[tuple[str, ...]] = set()
+    for sub in candidates:
+        cur = sub
+        while len(cur) > 1 and cur[0] in _GENERIC_NAME_STOP_TOKENS and len("".join(cur[1:])) >= 4:
+            cur = cur[1:]
+        while len(cur) > 1 and cur[-1] in _GENERIC_NAME_STOP_TOKENS and len("".join(cur[:-1])) >= 4:
+            cur = cur[:-1]
+        # Trim lower-specificity boundary container words (e.g. Rung1Tier -> Rung1 when Tier is shared outside ext)
+        changed = True
+        while changed and len(cur) > 1:
+            changed = False
+            cur_spec = _spec(cur)
+            if (
+                cur[-1] in ("Tier", "Node", "Item", "Task", "Entry")
+                and len("".join(cur[:-1])) >= 4
+                and _spec((cur[-1],)) < cur_spec
+                and _spec(cur[:-1]) >= cur_spec
+            ):
+                cur = cur[:-1]
+                changed = True
+        if not all(t in _GENERIC_NAME_STOP_TOKENS for t in cur) and len("".join(cur)) >= 4:
+            refined.add(cur)
+
+    if not refined:
+        return ""
+
+    def _rank(sub: tuple[str, ...]) -> tuple[float, int, int, int, str]:
+        spec = _spec(sub)
+        n_sub = len(sub)
+        all_prefix = all(s[:n_sub] == sub for s in seqs)
+        all_suffix = all(s[-n_sub:] == sub for s in seqs)
+        pos_bonus = 3 if all_prefix else (2 if all_suffix else 1)
+        joined = "".join(sub)
+        return (round(spec, 6), pos_bonus, n_sub, len(joined), joined)
+
+    best = max(refined, key=_rank)
+    return "".join(best)
+
+
 def is_zero_arg_constant_method(member: MethodMember) -> bool:
     if member.is_abstract:
         return False
@@ -549,11 +676,66 @@ def is_zero_arg_constant_method(member: MethodMember) -> bool:
     return False
 
 
+def _is_direct_param_passthrough(
+    call: ast.Call,
+    param_names: frozenset[str],
+) -> bool:
+    forwarded: set[str] = set()
+    for arg in call.args:
+        inner = arg.value if isinstance(arg, ast.Starred) else arg
+        if not isinstance(inner, ast.Name) or inner.id not in param_names:
+            return False
+        forwarded.add(inner.id)
+    for kw in call.keywords:
+        if not isinstance(kw.value, ast.Name) or kw.value.id not in param_names:
+            return False
+        if kw.arg is not None and kw.arg != kw.value.id:
+            return False
+        forwarded.add(kw.value.id)
+    return forwarded == param_names
+
+
+def _method_uses_cls_nominal_identity(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    cls_param: str,
+) -> bool:
+    for sub in ast.walk(fn):
+        if isinstance(sub, ast.Call):
+            c_short = _short_callee_of(sub.func)
+            if c_short in ("isinstance", "issubclass") and len(sub.args) >= 2:
+                if any(
+                    isinstance(n, ast.Name) and n.id == cls_param for n in ast.walk(sub.args[1])
+                ):
+                    return True
+            elif (
+                isinstance(sub.func, ast.Attribute)
+                and sub.func.attr in ("get", "setdefault")
+                and sub.args
+                and isinstance(sub.args[0], ast.Name)
+                and sub.args[0].id == cls_param
+            ):
+                return True
+        elif isinstance(sub, ast.Subscript):
+            if isinstance(sub.slice, ast.Name) and sub.slice.id == cls_param:
+                return True
+        elif isinstance(sub, ast.Compare) and any(
+            isinstance(op, (ast.Is, ast.IsNot)) for op in sub.ops
+        ):
+            operands = [sub.left, *sub.comparators]
+            if any(isinstance(op_e, ast.Name) and op_e.id == cls_param for op_e in operands):
+                return True
+    return False
+
+
 def _detect_forwarding_method(
     class_qualname: str,
     fn: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> tuple[AstPatternSite, ...]:
     if (fn.name.startswith("__") and fn.name.endswith("__")) or fn.name.startswith("visit_"):
+        return ()
+    if any(
+        _short_name(ast.unparse(d).split("(", 1)[0]) == "abstractmethod" for d in fn.decorator_list
+    ):
         return ()
     stmts = [
         s
@@ -570,7 +752,9 @@ def _detect_forwarding_method(
     if not isinstance(val, ast.Call) or not isinstance(val.func, ast.Attribute):
         return ()
     all_pos = [*fn.args.posonlyargs, *fn.args.args]
-    receiver = all_pos[0].arg if all_pos else "self"
+    if not all_pos:
+        return ()
+    receiver = all_pos[0].arg
     param_names = frozenset(
         [
             *(a.arg for a in all_pos[1:]),
@@ -579,22 +763,14 @@ def _detect_forwarding_method(
             *([fn.args.kwarg.arg] if fn.args.kwarg else []),
         ]
     )
-    passed_names = frozenset(
-        child.id
-        for expr in (*val.args, *(kw.value for kw in val.keywords))
-        for child in ast.walk(expr)
-        if isinstance(child, ast.Name)
-    )
-    forwards_all = bool(param_names) and param_names.issubset(passed_names)
     outer = val.func
-    parts = ast.unparse(outer.value).split(".")
     if (
-        len(parts) == 2
-        and parts[0] == receiver
-        and not parts[1].startswith("__")
-        and (
-            outer.attr == fn.name or (forwards_all and outer.attr not in _CONTAINER_MUTATOR_METHODS)
-        )
+        isinstance(outer.value, ast.Attribute)
+        and isinstance(outer.value.value, ast.Name)
+        and outer.value.value.id == receiver
+        and not outer.value.attr.startswith("__")
+        and outer.attr == fn.name
+        and _is_direct_param_passthrough(val, param_names)
     ):
         return (
             AstPatternSite(
@@ -603,7 +779,7 @@ def _detect_forwarding_method(
                 end_lineno=fn.end_lineno or fn.lineno,
                 owner_symbol=class_qualname,
                 primary_name=fn.name,
-                secondary_name=parts[1],
+                secondary_name=outer.value.attr,
                 related_symbols=(outer.attr,),
             ),
         )
@@ -702,7 +878,9 @@ def _init_subclass_performs_registration(member: MethodMember) -> bool:
     return False
 
 
-def _audit_broad_handler(handler: ast.ExceptHandler) -> tuple[AstPatternSite, ...]:
+def _audit_broad_handler(
+    handler: ast.ExceptHandler, owner_symbol: str = ""
+) -> tuple[AstPatternSite, ...]:
     caught = ast.unparse(handler.type) if handler.type is not None else "BaseException"
     if handler.type is not None and _short_name(caught) not in _BROAD_EXCEPTION_NAMES:
         return ()
@@ -732,7 +910,7 @@ def _audit_broad_handler(handler: ast.ExceptHandler) -> tuple[AstPatternSite, ..
             kind="broad_swallow",
             lineno=handler.lineno,
             end_lineno=handler.end_lineno or handler.lineno,
-            owner_symbol="",
+            owner_symbol=owner_symbol,
             primary_name=caught,
             secondary_name="broad exception caught without re-raise or nominal error carrier",
         ),
@@ -1060,6 +1238,9 @@ class SharedCapabilityBundle:
     e_excess: int
     is_crossing_product: bool
     removable_loc: int
+    shared_name_phrase: str = ""
+    is_field_bundle: bool = False
+    gap_is_exact: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -1087,6 +1268,8 @@ class RemovableClassLedger:
     single_owner_clusters: tuple[ClassCompressionCluster, ...]
     mirror_clusters: tuple[ClassCompressionCluster, ...]
     biclique_bundles: tuple[SharedCapabilityBundle, ...]
+    empty_combiner_clusters: tuple[ClassCompressionCluster, ...] = ()
+    template_bundles: tuple[ParameterizedTemplateBundle, ...] = ()
 
     @property
     def duplicate_qualnames(self) -> tuple[str, ...]:
@@ -1109,6 +1292,10 @@ class RemovableClassLedger:
         return tuple(q for c in self.single_owner_clusters for q in c.removable_qualnames)
 
     @property
+    def empty_combiner_qualnames(self) -> tuple[str, ...]:
+        return tuple(q for c in self.empty_combiner_clusters for q in c.removable_qualnames)
+
+    @property
     def mirror_removable_qualnames(self) -> tuple[str, ...]:
         return tuple(q for c in self.mirror_clusters for q in c.removable_qualnames)
 
@@ -1119,6 +1306,7 @@ class RemovableClassLedger:
                 *self.dead_qualnames,
                 *self.duplicate_qualnames,
                 *self.single_consumer_qualnames,
+                *self.empty_combiner_qualnames,
                 *self.cartesian_qualnames,
                 *self.data_leaf_qualnames,
                 *self.single_owner_qualnames,
@@ -1212,6 +1400,30 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
         self._func_calls_stack: list[list[tuple[str, int, bool]]] = []
         self._func_sinks_stack: list[list[tuple[str, str, int, bool]]] = []
         self._scope_var_types: list[dict[str, str]] = [{}]
+        self._type_param_scopes: list[dict[str, str]] = [{}]
+
+    def _collect_type_params(self, type_params: Sequence[object]) -> dict[str, str]:
+        tp_map: dict[str, str] = {}
+        for tp in type_params:
+            if sys.version_info >= (3, 12) and isinstance(tp, ast.TypeVar):
+                if tp.bound is not None:
+                    self._visit_annotation(tp.bound)
+                    tp_map[tp.name] = _single_nominal_annotation(tp.bound)
+                else:
+                    tp_map[tp.name] = ""
+            elif hasattr(tp, "name"):
+                tp_name = getattr(tp, "name", "")
+                if isinstance(tp_name, str) and tp_name:
+                    tp_map[tp_name] = ""
+        return tp_map
+
+    def _resolve_inferred_nominal_type(self, raw_type: str) -> str:
+        if not raw_type:
+            return ""
+        for tp_scope in reversed(self._type_param_scopes):
+            if raw_type in tp_scope:
+                return tp_scope[raw_type]
+        return raw_type
 
     def _resolve_rel(self, level: int, target: str) -> str:
         if level <= 0:
@@ -1309,6 +1521,8 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
             self.has_star_import = True
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        if self._class_stack and not self._func_stack:
+            self.class_instance_attrs[self._class_stack[-1]].add(node.name)
         qual = (
             f"{self._class_stack[-1]}.{node.name}"
             if self._class_stack
@@ -1321,15 +1535,18 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
         for b in node.bases:
             self.visit(b)
         self._base_expr_depth -= 1
+        cls_tp_map = self._collect_type_params(getattr(node, "type_params", ()))
         for kw in node.keywords:
             self.visit(kw.value)
         self._class_stack.append(qual)
         self._class_bases_stack.append(bases)
+        self._type_param_scopes.append(cls_tp_map)
         self._scope_var_types.append({})
         self.pattern_sites.extend(_audit_deferred_callback_collisions(qual, node))
         for stmt in node.body:
             self.visit(stmt)
         self._scope_var_types.pop()
+        self._type_param_scopes.pop()
         self._class_bases_stack.pop()
         self._class_stack.pop()
 
@@ -1353,12 +1570,24 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
         else:
             fn_qual = f"{self.module_name}.{node.name}"
 
+        if is_method and self._type_checking_depth > 0:
+            self.class_instance_attrs[self._class_stack[-1]].add(node.name)
         for dec in node.decorator_list:
-            self.visit(dec)
-            if _short_callee_of(dec) == "handles" and isinstance(dec, ast.Call):
+            if isinstance(dec, ast.Call) and _short_callee_of(dec.func) == "handles":
+                self.visit(dec.func)
+                self._type_test_depth += 1
                 for arg in dec.args:
                     for t in _extract_type_exprs(arg):
                         self.nominal_admissions.add(t)
+                    self.visit(arg)
+                self._type_test_depth -= 1
+                for kw in dec.keywords:
+                    self.visit(kw.value)
+            else:
+                self.visit(dec)
+
+        fn_tp_map = self._collect_type_params(getattr(node, "type_params", ()))
+        self._type_param_scopes.append(fn_tp_map)
 
         for default in (
             *node.args.defaults,
@@ -1384,7 +1613,9 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
         for arg_node in all_arg_nodes:
             if arg_node.annotation is not None:
                 self._visit_annotation(arg_node.annotation)
-                inferred = _single_nominal_annotation(arg_node.annotation)
+                inferred = self._resolve_inferred_nominal_type(
+                    _single_nominal_annotation(arg_node.annotation)
+                )
                 if inferred and arg_node.arg not in local_types:
                     local_types[arg_node.arg] = inferred
         if node.returns is not None:
@@ -1393,6 +1624,20 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
             self._class_stack.pop()
             self.pattern_sites.extend(_detect_forwarding_method(self._class_stack[-1], node))
             self.pattern_sites.extend(_detect_getter_setter_slop(self._class_stack[-1], node))
+            if (
+                all_pos
+                and all_pos[0].arg == "cls"
+                and _method_uses_cls_nominal_identity(node, "cls")
+            ):
+                self.pattern_sites.append(
+                    AstPatternSite(
+                        kind="cls_nominal_dispatch",
+                        lineno=node.lineno,
+                        end_lineno=node.end_lineno or node.lineno,
+                        owner_symbol=self._class_stack[-1],
+                        primary_name=node.name,
+                    )
+                )
         else:
             self._func_qual_stack.pop()
 
@@ -1412,6 +1657,7 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
             self.visit(stmt)
 
         self._scope_var_types.pop()
+        self._type_param_scopes.pop()
         calls = tuple(self._func_calls_stack.pop())
         sinks = tuple(self._func_sinks_stack.pop())
         self._func_qual_stack.pop()
@@ -1469,6 +1715,8 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         if self._class_stack and not self._func_stack and isinstance(node.target, ast.Name):
             fname = node.target.id
+            if self._type_checking_depth > 0:
+                self.class_instance_attrs[self._class_stack[-1]].add(fname)
             ann_txt = ast.unparse(node.annotation)
             if fname.startswith(("_fn_", "_m_")) or (
                 fname.startswith("_") and "Callable[" in ann_txt
@@ -1484,7 +1732,9 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
                     )
                 )
         elif self._func_stack and isinstance(node.target, ast.Name):
-            inferred = _single_nominal_annotation(node.annotation)
+            inferred = self._resolve_inferred_nominal_type(
+                _single_nominal_annotation(node.annotation)
+            )
             if inferred:
                 self._scope_var_types[-1][node.target.id] = inferred
         self._check_top_side_table_or_all([node.target], node.value, node.lineno, node.end_lineno)
@@ -1773,6 +2023,35 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
             return
 
         if (
+            callee in ("handler_for", "handler_names_for", "resolved_handler_names", "project_type")
+            and node.args
+        ):
+            for t in _extract_type_exprs(node.args[0]):
+                self.nominal_admissions.add(t)
+            self.visit(node.func)
+            self._type_test_depth += 1
+            self.visit(node.args[0])
+            self._type_test_depth -= 1
+            for extra_arg in node.args[1:]:
+                self.visit(extra_arg)
+            for kw in node.keywords:
+                self.visit(kw.value)
+            return
+
+        if callee == "_build_nominal_lookup" and len(node.args) >= 2:
+            self.visit(node.func)
+            self.visit(node.args[0])
+            self._type_test_depth += 1
+            for extra_arg in node.args[1:]:
+                for t in _extract_type_exprs(extra_arg):
+                    self.nominal_admissions.add(t)
+                self.visit(extra_arg)
+            self._type_test_depth -= 1
+            for kw in node.keywords:
+                self.visit(kw.value)
+            return
+
+        if (
             callee in ("getattr", "hasattr")
             and len(node.args) >= 2
             and isinstance(node.args[1], ast.Constant)
@@ -1892,7 +2171,46 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
                     tested_types=tuple(chain_types),
                 )
             )
+        # Control-flow type narrowing for positive `if isinstance/issubclass(x, T):`
+        pos_subj, pos_types = self._extract_isinstance_test(node.test)
+        if pos_subj.isidentifier() and len(pos_types) == 1:
+            narrowed = self._resolve_inferred_nominal_type(pos_types[0])
+            self.visit(node.test)
+            if narrowed:
+                self._scope_var_types.append({pos_subj: narrowed})
+            for stmt in node.body:
+                self.visit(stmt)
+            if narrowed:
+                self._scope_var_types.pop()
+            for stmt in node.orelse:
+                self.visit(stmt)
+            return
+        # Guard narrowing for `if not isinstance/issubclass(x, T): raise/return`
+        if (
+            isinstance(node.test, ast.UnaryOp)
+            and isinstance(node.test.op, ast.Not)
+            and not node.orelse
+            and node.body
+            and isinstance(node.body[-1], (ast.Raise, ast.Return, ast.Continue, ast.Break))
+        ):
+            neg_subj, neg_types = self._extract_isinstance_test(node.test.operand)
+            if neg_subj.isidentifier() and len(neg_types) == 1:
+                narrowed = self._resolve_inferred_nominal_type(neg_types[0])
+                self.visit(node.test)
+                for stmt in node.body:
+                    self.visit(stmt)
+                if narrowed:
+                    self._scope_var_types[-1][neg_subj] = narrowed
+                return
         self.generic_visit(node)
+
+    def visit_Assert(self, node: ast.Assert) -> None:
+        self.generic_visit(node)
+        subj, types = self._extract_isinstance_test(node.test)
+        if subj.isidentifier() and len(types) == 1:
+            narrowed = self._resolve_inferred_nominal_type(types[0])
+            if narrowed:
+                self._scope_var_types[-1][subj] = narrowed
 
     def _collect_isinstance_ladder(self, root_if: ast.If) -> tuple[str, list[str], int]:
         subject = ""
@@ -1968,10 +2286,13 @@ class _ModuleDeepIndexer(ast.NodeVisitor):
                         primary_name=t,
                     )
                 )
-        self.pattern_sites.extend(_audit_broad_handler(node))
+        self.pattern_sites.extend(
+            _audit_broad_handler(node, owner_symbol=self._current_enclosing_symbol())
+        )
         self.generic_visit(node)
 
 
+_EXTERNAL_MEMBERS_MEMO: dict[str, frozenset[str]] = {}
 _PARSED_MODULE_CACHE: dict[tuple[str, int, int, str], ParsedModule] = {}
 _DECL_IMPORTS_CACHE: dict[
     tuple[str, bool, str], tuple[tuple[StaticClassDeclaration, ...], Mapping[str, str]]
@@ -2011,7 +2332,7 @@ def _collect_external_search_roots(primary_root: Path | None = None) -> tuple[Pa
                 continue
             for raw in lines:
                 line = raw.strip()
-                if not line or line.startswith("#") or line.startswith("import "):
+                if not line or line.startswith(("#", "import ")):
                     continue
                 cand = (sp / line).resolve() if not Path(line).is_absolute() else Path(line).resolve()
                 if cand.is_dir() and cand not in seen and cand != excl:
@@ -2244,6 +2565,7 @@ def _lookup_safe_external_mro(
     return out_rt
 
 
+
 def _discover_external_mros(
     modules: Sequence[ParsedModule],
     first_party_quals: frozenset[str],
@@ -2266,6 +2588,51 @@ def _discover_external_mros(
                     ext_mros[target] = hit[0]
                     reg_acc.update(hit[1])
     return ext_mros, frozenset(reg_acc)
+
+
+def _safe_external_attr_set(c: type) -> frozenset[str]:
+    raw = (set(dir(c)) | set(dir(type(c)))) - {"__getattr__", "__getattribute__"}
+    if c not in (object, type):
+        if "__getattr__" in c.__dict__:
+            raw.add("__getattr__")
+        if "__getattribute__" in c.__dict__:
+            raw.add("__getattribute__")
+    meta = type(c)
+    if meta not in (object, type) and "__getattr__" in meta.__dict__:
+        raw.add("__getattr__")
+    return frozenset(raw)
+
+
+def _lookup_external_class_members(target_sym: str) -> frozenset[str]:
+    if target_sym in _EXTERNAL_MEMBERS_MEMO:
+        return _EXTERNAL_MEMBERS_MEMO[target_sym]
+    if "." not in target_sym:
+        _EXTERNAL_MEMBERS_MEMO[target_sym] = frozenset()
+        return frozenset()
+    mod_name, attr_name = target_sym.rsplit(".", 1)
+    top_pkg = mod_name.split(".", 1)[0]
+    if (
+        mod_name not in _SAFE_EXTERNAL_MRO_MODULES
+        and top_pkg not in _SAFE_EXTERNAL_MRO_MODULES
+        and mod_name not in sys.modules
+    ):
+        _EXTERNAL_MEMBERS_MEMO[target_sym] = frozenset()
+        return frozenset()
+    try:
+        mod_obj = sys.modules.get(mod_name) or importlib.import_module(mod_name)
+        cls_obj = getattr(mod_obj, attr_name, None)
+    except (ImportError, AttributeError, TypeError, ValueError, OSError):
+        _EXTERNAL_MEMBERS_MEMO[target_sym] = frozenset()
+        return frozenset()
+    if not isinstance(cls_obj, type):
+        _EXTERNAL_MEMBERS_MEMO[target_sym] = frozenset()
+        return frozenset()
+    combined: set[str] = set(_safe_external_attr_set(cls_obj))
+    for anc in cls_obj.__mro__:
+        combined.update(_safe_external_attr_set(anc))
+    frozen = frozenset(combined)
+    _EXTERNAL_MEMBERS_MEMO[target_sym] = frozen
+    return frozen
 
 
 def _resolve_static_class_graph_fault_tolerant(
@@ -2678,6 +3045,7 @@ class ProgramGraph:
         self.qual_prod_owners: dict[str, set[str]] = defaultdict(set)
         self.qual_prod_modules: dict[str, set[str]] = defaultdict(set)
         self.queried_registry_receivers: set[str] = set()
+        self.subclasses_enumerated_roots: set[str] = set()
         self.global_registry_attr_reads: set[str] = set()
         self.cross_module_imported_symbols: set[str] = set()
         self.global_nominal_admissions: set[str] = set()
@@ -2745,6 +3113,20 @@ class ProgramGraph:
                     rq = self.resolve_symbol(mod.module_name, t_site.receiver_type)
                     if rq in self.declarations:
                         self.queried_registry_receivers.add(rq)
+                        if t_site.attr_name == "__subclasses__":
+                            self.subclasses_enumerated_roots.add(rq)
+            for decl_item in mod.declarations:
+                for mem_item in decl_item.members:
+                    if isinstance(mem_item, MethodMember) and mem_item.handled_types:
+                        for raw_ht in mem_item.handled_types:
+                            resolved_ht = self.resolve_symbol(mod.module_name, raw_ht)
+                            if resolved_ht in self.declarations:
+                                self.global_nominal_admissions.add(resolved_ht)
+            for cls_disp_site in mod.sites_of_kind("cls_nominal_dispatch"):
+                root_disp_q = cls_disp_site.owner_symbol
+                if root_disp_q in self.declarations:
+                    self.global_nominal_admissions.add(root_disp_q)
+                    self.global_nominal_admissions.update(self.subclasses_of.get(root_disp_q, ()))
 
             if not mod.is_test:
                 # Expand module-local singleton bindings `CONST = Helper()` to consumers of `CONST`
@@ -2817,6 +3199,21 @@ class ProgramGraph:
 
     def stratum_of(self, dotted_module: str) -> StratumSpec | None:
         return StratumSpec.find_stratum(self.strata, dotted_module)
+
+    def can_module_import_top_level(self, src_module: str, dst_module: str) -> bool:
+        """Return True when ``src_module`` can top-level import ``dst_module`` without cycle or stratum violation."""
+        if src_module == dst_module:
+            return True
+        if self.top_level_import_reaches(dst_module, src_module):
+            return False
+        s_src = self.stratum_of(src_module)
+        s_dst = self.stratum_of(dst_module)
+        return not (
+            s_src is not None
+            and s_dst is not None
+            and s_src.name != s_dst.name
+            and s_dst.name not in s_src.allows
+        )
 
     def top_level_import_reaches(self, src_module: str, dst_module: str) -> bool:
         """Return True when ``src_module`` can reach ``dst_module`` via module-load-time imports."""
@@ -3071,7 +3468,7 @@ class ProgramGraph:
                     if head in b_map:
                         return _follow(f"{b_map[head]}.{rest}")
             followed = _follow(clean)
-            if followed in decls_by_qual:
+            if followed in decls_by_qual or "." in clean:
                 return followed
             cands = classes_by_short.get(_short_name(clean), ())
             return cands[0] if len(cands) == 1 else followed
@@ -3133,11 +3530,14 @@ class ProgramGraph:
             if clean in mod.import_bindings:
                 return self._follow_reexports(mod.import_bindings[clean])
             if "." in clean:
-                head, rest = clean.split(".", 1)
-                if head in mod.import_bindings:
-                    return self._follow_reexports(f"{mod.import_bindings[head]}.{rest}")
+                parts = clean.split(".")
+                for split_at in range(len(parts) - 1, 0, -1):
+                    prefix = ".".join(parts[:split_at])
+                    if prefix in mod.import_bindings:
+                        suffix = ".".join(parts[split_at:])
+                        return self._follow_reexports(f"{mod.import_bindings[prefix]}.{suffix}")
         followed = self._follow_reexports(clean)
-        if followed in self.declarations:
+        if followed in self.declarations or "." in clean:
             return followed
         short = _short_name(clean)
         candidates = self.classes_by_short_name.get(short, ())
@@ -3254,6 +3654,14 @@ class ProgramGraph:
             return False
         return True
 
+    def has_closed_first_party_family(self, qualname: str) -> bool:
+        """Return True when ``qualname`` and all its subclasses have closed first-party MROs."""
+        if not self.has_closed_first_party_mro(qualname):
+            return False
+        return all(
+            self.has_closed_first_party_mro(sub_q) for sub_q in self.subclasses_of.get(qualname, ())
+        )
+
     def family_declared_members(self, qualname: str) -> frozenset[str]:
         cached = self._family_member_cache.get(qualname)
         if cached is not None:
@@ -3261,7 +3669,13 @@ class ProgramGraph:
         rcls = self.resolved_classes.get(qualname)
         if rcls is None:
             return frozenset()
-        related = set(rcls.mro) | set(self.subclasses_of.get(qualname, ()))
+        related: set[str] = set(rcls.mro)
+        for sub_q in self.subclasses_of.get(qualname, ()):
+            sub_rcls = self.resolved_classes.get(sub_q)
+            if sub_rcls is not None:
+                related.update(sub_rcls.mro)
+            else:
+                related.add(sub_q)
         members: set[str] = set(_BUILTIN_OR_META_ATTRS)
         for cls_q in related:
             decl = self.declarations.get(cls_q)
@@ -3270,6 +3684,8 @@ class ProgramGraph:
                     members.add(m.name)
                 for s_name in decl.slots_layout.slot_names:
                     members.add(s_name)
+            else:
+                members.update(_lookup_external_class_members(cls_q))
             c_mod = self.class_module.get(cls_q)
             if c_mod is not None:
                 members.update(c_mod.class_instance_attrs.get(cls_q, ()))
@@ -3477,11 +3893,28 @@ class ProgramGraph:
             return False
         return self.is_live_registration_tree(qualname)
 
+    def is_subclasses_enumerated_member(
+        self,
+        qualname: str,
+        dead_ancestors: frozenset[str] = frozenset(),
+    ) -> bool:
+        rcls = self.resolved_classes.get(qualname)
+        if rcls is None:
+            return False
+        if qualname in self.subclasses_enumerated_roots and self.subclasses_of.get(qualname):
+            return True
+        return any(
+            anc in self.subclasses_enumerated_roots and anc not in dead_ancestors
+            for anc in rcls.mro[1:]
+        )
+
     def has_nominal_identity_obligation(self, qualname: str) -> bool:
         rcls = self.resolved_classes.get(qualname)
         if rcls is None:
             return True
         if qualname in self.public_reexports or self.has_direct_nominal_type_test(qualname):
+            return True
+        if self.is_subclasses_enumerated_member(qualname):
             return True
         if any(
             k not in _NON_DOMAIN_CLASS_KEYWORDS for k, _ in rcls.declaration.class_keywords
@@ -3556,6 +3989,8 @@ class ProgramGraph:
                     continue
                 if self.is_live_registered_plugin(qual, frozenset(dead_set)):
                     continue
+                if self.is_subclasses_enumerated_member(qual, frozenset(dead_set)):
+                    continue
                 dead_set.add(qual)
                 dead.append(qual)
                 changed = True
@@ -3578,11 +4013,21 @@ class ProgramGraph:
                 continue
             if any(k not in ("metaclass", "register") for k, _ in decl.class_keywords):
                 continue
-            if not _is_importable_dotted_module(self.class_module[qual].module_name):
+            c_mod = self.class_module[qual]
+            if not _is_importable_dotted_module(c_mod.module_name):
                 continue
+            if decl.qualname != f"{c_mod.module_name}.{decl.simple_name}":
+                continue
+            has_non_object_base = bool(rcls.resolved_bases) and rcls.resolved_bases != ("object",)
+            has_generic_base = any(_short_name(b) == "Generic" for b in decl.base_exprs)
             reg_disc = (
                 decl.simple_name
-                if (rcls.has_registration_contract and self.is_live_registration_tree(qual))
+                if (
+                    has_non_object_base
+                    or has_generic_base
+                    or self.is_live_registered_plugin(qual)
+                    or (rcls.has_registration_contract and self.is_live_registration_tree(qual))
+                )
                 else ""
             )
             dc_sig = (
@@ -3678,19 +4123,24 @@ class ProgramGraph:
         for qual, rcls in sorted(self.resolved_classes.items()):
             if qual in excluded or not self.is_writable_prod_class(qual):
                 continue
-            live_children = [
-                c for c in self.direct_subclasses_of.get(qual, ()) if c not in excluded
-            ]
-            if len(live_children) != 1:
+            all_direct_children = self.direct_subclasses_of.get(qual, ())
+            if len(all_direct_children) != 1:
                 continue
-            child_q = live_children[0]
-            if not self.is_writable_prod_class(child_q):
+            child_q = all_direct_children[0]
+            if child_q in excluded or not self.is_writable_prod_class(child_q):
                 continue
             if not self.is_uninstantiated_single_consumer(qual, child_q):
                 continue
             decl = rcls.declaration
             child_rcls = self.resolved_classes[child_q]
             child_decl = child_rcls.declaration
+            p_mod = self.class_module[qual]
+            c_mod = self.class_module[child_q]
+            if (
+                decl.qualname != f"{p_mod.module_name}.{decl.simple_name}"
+                or child_decl.qualname != f"{c_mod.module_name}.{child_decl.simple_name}"
+            ):
+                continue
             if (
                 not rcls.uses_abc_meta
                 and child_rcls.uses_abc_meta
@@ -3704,8 +4154,135 @@ class ProgramGraph:
                 continue
             if child_decl.form.is_dynamic and (decl.members or len(decl.base_exprs) > 1):
                 continue
+            if (
+                p_mod.module_name != c_mod.module_name
+                and self.qual_non_base_use_counts.get(qual, 0) > 0
+            ):
+                blocked_by_dag = False
+                for ref_m in self.modules:
+                    if not ref_m.is_writable or ref_m.module_name == c_mod.module_name:
+                        continue
+                    if ref_m.module_name == p_mod.module_name:
+                        uses_outside = any(
+                            ln < max(decl.lineno - 2, 1) or ln > decl.end_lineno
+                            for ln in p_mod.name_uses.get(decl.simple_name, ())
+                        )
+                    else:
+                        uses_outside = decl.simple_name in ref_m.import_bindings or any(
+                            self._follow_reexports(bt) == qual
+                            for bt in ref_m.import_bindings.values()
+                        )
+                    if uses_outside and not self.can_module_import_top_level(
+                        ref_m.module_name, c_mod.module_name
+                    ):
+                        blocked_by_dag = True
+                        break
+                if blocked_by_dag:
+                    continue
             pairs.append((qual, child_q))
         return tuple(pairs)
+
+    def compute_empty_multi_child_combiners(
+        self,
+        excluded: frozenset[str] = frozenset(),
+    ) -> tuple[ClassCompressionCluster, ...]:
+        """Unreferenced empty intermediate base-combiner/tier classes with >=2 writable subclasses."""
+        clusters: list[ClassCompressionCluster] = []
+        for qual, rcls in sorted(self.resolved_classes.items()):
+            if qual in excluded or not self.is_writable_prod_class(qual):
+                continue
+            decl = rcls.declaration
+            if decl.form.is_dynamic or decl.explicit_metaclass:
+                continue
+            if any(k not in _NON_DOMAIN_CLASS_KEYWORDS for k, _ in decl.class_keywords):
+                continue
+            non_slot_members = [m for m in decl.members if m.name != "__slots__"]
+            if non_slot_members:
+                continue
+            c_mod = self.class_module[qual]
+            if c_mod.class_instance_attrs.get(qual):
+                continue
+            non_obj_bases = [
+                b.strip() for b in decl.base_exprs if b.strip() and b.strip() != "object"
+            ]
+            if not non_obj_bases:
+                continue
+            if not any(
+                _short_name(b) not in _PASSIVE_ANCESTOR_SHORT_NAMES for b in non_obj_bases
+            ) or any(
+                _short_name(b) in ("AutoRegisterMeta", "DeclaredFamily") for b in non_obj_bases
+            ):
+                continue
+            if (
+                qual in self.public_reexports
+                or self.is_exception_lineage(qual)
+                or self.has_direct_nominal_type_test(qual)
+                or qual in self.queried_registry_receivers
+                or self.qual_non_base_use_counts.get(qual, 0) > 0
+            ):
+                continue
+            live_children = sorted(
+                c for c in self.direct_subclasses_of.get(qual, ()) if c not in excluded
+            )
+            if len(live_children) < 2:
+                continue
+            # Paper 1 Fig. 7 (p. 18): preserve declared multi-parent combinations whenShared(B1..Bk) saves header edges (k * n > k + n)
+            k_bases = len(non_obj_bases)
+            n_kids = len(live_children)
+            if k_bases >= 2 and (k_bases * n_kids > k_bases + n_kids):
+                continue
+            if not all(
+                self.is_writable_prod_class(c) and not self.declarations[c].form.is_dynamic
+                for c in live_children
+            ):
+                continue
+            if decl.dataclass_policy.is_dataclass and not all(
+                self.declarations[c].dataclass_policy == decl.dataclass_policy
+                for c in live_children
+            ):
+                continue
+            rem_loc = max(decl.end_lineno - decl.lineno + 1, 2)
+            clusters.append(
+                ClassCompressionCluster(
+                    tier="single_consumer",
+                    subkind="empty_multi_child_combiner",
+                    anchor_qualname=live_children[0],
+                    auxiliary_names=tuple(live_children),
+                    member_qualnames=(qual, *live_children),
+                    removable_qualnames=(qual,),
+                    removable_loc=rem_loc,
+                )
+            )
+        return tuple(clusters)
+
+    def _is_active_behavioral_or_queried_plugin(self, qual: str) -> bool:
+        decl = self.declarations.get(qual)
+        if decl is None or decl.form.is_dynamic or not self.is_live_registered_plugin(qual):
+            return False
+        rcls = self.resolved_classes[qual]
+        fp_ancs = [anc for anc in rcls.mro[1:] if anc in self.declarations]
+        if any(
+            anc in self.queried_registry_receivers or self.has_behavioral_computation(anc)
+            for anc in fp_ancs
+        ):
+            return True
+        for parent_q in rcls.resolved_bases:
+            if any(
+                self.has_behavioral_computation(sib)
+                for sib in self.direct_subclasses_of.get(parent_q, ())
+                if sib != qual
+            ):
+                return True
+        return bool(
+            self.global_registry_attr_reads
+            & {
+                "member_named",
+                "member_or_default",
+                "member_selected",
+                "recorded_member",
+                "members_with",
+            }
+        ) and any(_short_name(anc) in ("DeclaredFamily", "FamilyMember") for anc in rcls.mro[1:])
 
     def _is_zero_computation_leaf_candidate(
         self,
@@ -3717,8 +4294,10 @@ class ProgramGraph:
         if [c for c in self.direct_subclasses_of.get(qual, ()) if c not in excluded]:
             return False
         if (
-            self.is_exception_lineage(qual)
+            qual in self.public_reexports
+            or self.is_exception_lineage(qual)
             or self.has_direct_nominal_type_test(qual)
+            or self.is_subclasses_enumerated_member(qual)
             or self.qual_external_type_ann_counts.get(qual, 0) > 0
         ):
             return False
@@ -3736,12 +4315,33 @@ class ProgramGraph:
         clusters: list[ClassCompressionCluster] = []
         claimed: set[str] = set()
 
+        def _is_affixed_or_queried_nominal_plugin(q_cand: str) -> bool:
+            rc = self.resolved_classes[q_cand]
+            if self._has_external_domain_registry_base(q_cand):
+                return True
+            if any(_short_name(a) in ("BaseModel", "WireModel") for a in rc.mro):
+                return True
+            if not self.is_live_registered_plugin(q_cand):
+                return False
+            return any(
+                anc in self.queried_registry_receivers
+                or self.qual_external_type_ann_counts.get(anc, 0) > 0
+                or any(
+                    k not in _NON_DOMAIN_CLASS_KEYWORDS
+                    for k, _ in self.declarations[anc].class_keywords
+                )
+                for anc in rc.mro[1:]
+                if anc in self.declarations
+            )
+
         multi_leaves: dict[str, tuple[str, ...]] = {}
         base_to_leaves: dict[str, list[str]] = defaultdict(list)
         for qual, rcls in sorted(self.resolved_classes.items()):
             if (
                 not self._is_zero_computation_leaf_candidate(qual, excluded)
                 or qual in self.public_reexports
+                or bool(rcls.declaration.members)
+                or _is_affixed_or_queried_nominal_plugin(qual)
             ):
                 continue
             fp_bases = tuple(b for b in rcls.resolved_bases if b in self.declarations)
@@ -3772,13 +4372,64 @@ class ProgramGraph:
                 for b_q in sorted(comp_bases)
                 if sum(1 for l_q in comp_leaves if b_q in multi_leaves[l_q]) >= 2
             ]
-            if len(comp_leaves) < 2 or not reused_axes:
+            if len(comp_leaves) < 4 or len(reused_axes) < 4:
                 continue
-            if len(reused_axes) < 2 and not any(
-                not self.has_behavioral_computation(ax) for ax in reused_axes
-            ):
+            reused_set = frozenset(reused_axes)
+            leaf_axes = {l_q: frozenset(multi_leaves[l_q]) & reused_set for l_q in comp_leaves}
+            rect_leaves: set[str] = set()
+            rect_axes: set[str] = set()
+            for idx_x1, x1 in enumerate(reused_axes):
+                for x2 in reused_axes[idx_x1 + 1 :]:
+                    only_x1 = [
+                        l_q
+                        for l_q in comp_leaves
+                        if x1 in leaf_axes[l_q] and x2 not in leaf_axes[l_q]
+                    ]
+                    only_x2 = [
+                        l_q
+                        for l_q in comp_leaves
+                        if x2 in leaf_axes[l_q] and x1 not in leaf_axes[l_q]
+                    ]
+                    if len(only_x1) < 2 or len(only_x2) < 2:
+                        continue
+                    shared_ys = [
+                        y_q
+                        for y_q in reused_axes
+                        if y_q not in (x1, x2)
+                        and any(y_q in leaf_axes[l_q] for l_q in only_x1)
+                        and any(y_q in leaf_axes[l_q] for l_q in only_x2)
+                    ]
+                    if len(shared_ys) < 2:
+                        continue
+                    for idx_y1, y1 in enumerate(shared_ys):
+                        for y2 in shared_ys[idx_y1 + 1 :]:
+                            c11 = [
+                                l_q
+                                for l_q in only_x1
+                                if y1 in leaf_axes[l_q] and y2 not in leaf_axes[l_q]
+                            ]
+                            c12 = [
+                                l_q
+                                for l_q in only_x1
+                                if y2 in leaf_axes[l_q] and y1 not in leaf_axes[l_q]
+                            ]
+                            c21 = [
+                                l_q
+                                for l_q in only_x2
+                                if y1 in leaf_axes[l_q] and y2 not in leaf_axes[l_q]
+                            ]
+                            c22 = [
+                                l_q
+                                for l_q in only_x2
+                                if y2 in leaf_axes[l_q] and y1 not in leaf_axes[l_q]
+                            ]
+                            if c11 and c12 and c21 and c22:
+                                rect_leaves.update((*c11, *c12, *c21, *c22))
+                                rect_axes.update((x1, x2, y1, y2))
+            if len(rect_leaves) < 4:
                 continue
-            ordered_leaves = tuple(sorted(comp_leaves))
+            ordered_leaves = tuple(sorted(rect_leaves))
+            ordered_axes = tuple(sorted(rect_axes))
             claimed.update(ordered_leaves)
             rem_loc = sum(
                 max(self.declarations[q].end_lineno - self.declarations[q].lineno + 1, 1)
@@ -3788,8 +4439,8 @@ class ProgramGraph:
                 ClassCompressionCluster(
                     tier="cartesian",
                     subkind="multi_base_grid",
-                    anchor_qualname=reused_axes[0],
-                    auxiliary_names=tuple(sorted(comp_bases)),
+                    anchor_qualname=ordered_axes[0],
+                    auxiliary_names=ordered_axes,
                     member_qualnames=ordered_leaves,
                     removable_qualnames=ordered_leaves,
                     removable_loc=rem_loc,
@@ -3804,6 +4455,7 @@ class ProgramGraph:
                 qual in claimed
                 or qual in self.public_reexports
                 or not self._is_zero_computation_leaf_candidate(qual, excluded)
+                or _is_affixed_or_queried_nominal_plugin(qual)
                 or len(rcls.resolved_bases) != 1
             ):
                 continue
@@ -3861,8 +4513,13 @@ class ProgramGraph:
         for qual, rcls in sorted(self.resolved_classes.items()):
             if (
                 not self._is_zero_computation_leaf_candidate(qual, excluded)
+                or self._is_active_behavioral_or_queried_plugin(qual)
                 or len(rcls.resolved_bases) > 1
             ):
+                continue
+            if any(isinstance(m, MethodMember) for m in rcls.declaration.members):
+                continue
+            if not rcls.declaration.members and not rcls.declaration.form.is_dynamic:
                 continue
             is_dc_lineage = any(
                 self.declarations[a].dataclass_policy.is_dataclass
@@ -3948,11 +4605,141 @@ class ProgramGraph:
         )
         return tuple(clusters)
 
+    def _is_foldable_single_owner_slice(self, qual: str, host_q: str) -> bool:
+        """Verify S in C/T has 1:1 host lifetime or intra-method local scope (not 1-to-N collection or independent value record)."""
+        s_decl = self.declarations[qual]
+        h_decl = self.declarations[host_q]
+        h_mod = self.class_module[host_q]
+        s_simple = s_decl.simple_name
+
+        # Must not escape host's public method signatures or return annotations
+        for fn in h_mod.functions:
+            if fn.enclosing_class == host_q and not fn.name.startswith("_"):
+                if s_simple in _extract_annotation_identifiers(fn.return_annotation):
+                    return False
+                if s_simple in fn.signature_text:
+                    return False
+
+        # Must not be stored in a 1-to-N collection field on host_q
+        collection_prefixes = (
+            "list[",
+            "tuple[",
+            "dict[",
+            "set[",
+            "frozenset[",
+            "deque[",
+            "Sequence[",
+            "Mapping[",
+            "MutableMapping[",
+            "Iterable[",
+            "Iterator[",
+            "Collection[",
+        )
+        host_typed_fields = [
+            m
+            for m in h_decl.members
+            if isinstance(m, FieldMember)
+            and s_simple in _extract_annotation_identifiers(m.annotation)
+        ]
+        if len(host_typed_fields) > 1:
+            return False
+        if any(any(cp in m.annotation for cp in collection_prefixes) for m in host_typed_fields):
+            return False
+
+        try:
+            h_tree = ast.parse(h_mod.source)
+        except SyntaxError:
+            return False
+        h_cls: ast.ClassDef | None = None
+        for node in ast.walk(h_tree):
+            if (
+                isinstance(node, ast.ClassDef)
+                and node.name == h_decl.simple_name
+                and node.lineno == h_decl.lineno
+            ):
+                h_cls = node
+                break
+        if h_cls is None:
+            return False
+
+        # Walk host class AST: reject loop/comprehension 1-to-N construction, returns/yields of S, or multi-field ownership
+        loop_types = (
+            ast.For,
+            ast.AsyncFor,
+            ast.While,
+            ast.ListComp,
+            ast.SetComp,
+            ast.DictComp,
+            ast.GeneratorExp,
+        )
+        self_store_attrs: set[str] = set()
+        local_store_count = 0
+        total_ctor_calls = 0
+
+        def _walk_host(cur: ast.AST, in_loop: bool, in_method: str) -> bool:
+            nonlocal local_store_count, total_ctor_calls
+            next_loop = in_loop or isinstance(cur, loop_types)
+            if isinstance(cur, ast.ClassDef) and cur is not h_cls:
+                return True
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                in_method = cur.name
+            if isinstance(cur, (ast.Return, ast.Yield, ast.YieldFrom)) and cur.value is not None:
+                for sub in ast.walk(cur.value):
+                    if isinstance(sub, ast.Call) and _short_callee_of(sub.func) == s_simple:
+                        return False
+            if isinstance(cur, ast.Call) and _short_callee_of(cur.func) == s_simple:
+                if next_loop:
+                    return False
+                total_ctor_calls += 1
+            if (
+                isinstance(cur, (ast.Assign, ast.AnnAssign))
+                and cur.value is not None
+                and isinstance(cur.value, ast.Call)
+                and _short_callee_of(cur.value.func) == s_simple
+            ):
+                targets = cur.targets if isinstance(cur, ast.Assign) else [cur.target]
+                for tgt in targets:
+                    if (
+                        isinstance(tgt, ast.Attribute)
+                        and isinstance(tgt.value, ast.Name)
+                        and tgt.value.id == "self"
+                    ):
+                        if in_method not in ("__init__", "__post_init__"):
+                            return False
+                        self_store_attrs.add(tgt.attr)
+                    elif isinstance(tgt, ast.Name) and in_method:
+                        local_store_count += 1
+                    else:
+                        return False
+            for child in ast.iter_child_nodes(cur):
+                if not _walk_host(child, next_loop, in_method):
+                    return False
+            return True
+
+        if not _walk_host(h_cls, False, ""):
+            return False
+        if total_ctor_calls == 0:
+            return False
+        # Sub-form (a): intra-method local carrier dataclass (0 methods, assigned only to local var(s), never stored on self)
+        s_methods = [m for m in s_decl.members if isinstance(m, MethodMember)]
+        if not s_methods and s_decl.dataclass_policy.is_dataclass:
+            return not self_store_attrs and local_store_count == total_ctor_calls
+        # Sub-form (b): 1:1 owned helper component stored on exactly 1 self.<attr> in __init__
+        if len(self_store_attrs) == 1 and total_ctor_calls == 1 and local_store_count == 0:
+            h_winners = set(self.resolved_classes[host_q].winner_map()) - {"object"}
+            s_non_dunder = {
+                m.name
+                for m in s_decl.members
+                if not (m.name.startswith("__") and m.name.endswith("__"))
+            }
+            return not bool(s_non_dunder & h_winners)
+        return False
+
     def compute_single_owner_slice_clusters(
         self,
         excluded: frozenset[str] = frozenset(),
     ) -> tuple[ClassCompressionCluster, ...]:
-        """Paper 1 Thm. 4.6 ('Helpers don't help'): stateless namespaces, S in C/T, and W(r: T) wrappers."""
+        """Paper 1 Thm. 4.3 (e_H > 0), Prop. 4.19 & Fig. 10: stateless namespaces, S in C/T slices, and W(r: T) wrappers."""
         method_owner_counts: Counter[str] = Counter()
         for q_cand, r_cand in self.resolved_classes.items():
             if q_cand in excluded or not self.is_writable_prod_class(q_cand):
@@ -3965,7 +4752,13 @@ class ProgramGraph:
         for qual, rcls in sorted(self.resolved_classes.items()):
             if qual in excluded or not self.is_writable_prod_class(qual):
                 continue
-            if [c for c in self.direct_subclasses_of.get(qual, ()) if c not in excluded]:
+            if self.direct_subclasses_of.get(qual):
+                continue
+            c_mod_check = self.class_module[qual]
+            if (
+                rcls.declaration.qualname
+                != f"{c_mod_check.module_name}.{rcls.declaration.simple_name}"
+            ):
                 continue
             if (
                 qual in self.public_reexports
@@ -3984,10 +4777,20 @@ class ProgramGraph:
             c_mod = self.class_module[qual]
             rem_loc = max(decl.end_lineno - decl.lineno + 1, 2)
 
-            # 4.6a: Zero-state procedure namespace class (0 fields/attrs, 0 self.<state> accesses, 0 bases, non-polymorphic methods)
+            # 4.6a: Zero-state procedure namespace class (0 instance fields, 0 self.<state> accesses, 0 bases, non-polymorphic methods)
             decl_methods = [m for m in decl.members if isinstance(m, MethodMember)]
+            decl_consts = [
+                m
+                for m in decl.members
+                if isinstance(m, AttributeMember)
+                or (isinstance(m, FieldMember) and "ClassVar" in m.annotation and m.has_default)
+            ]
             own_member_names = frozenset(m.name for m in decl.members)
-            only_methods = bool(decl_methods) and len(decl_methods) == len(decl.members)
+            only_methods = (
+                bool(decl_methods)
+                and not decl.dataclass_policy.is_dataclass
+                and len(decl_methods) + len(decl_consts) == len(decl.members)
+            )
             has_dunder_method = any(
                 m.name.startswith("__") and m.name.endswith("__") for m in decl_methods
             )
@@ -4031,7 +4834,7 @@ class ProgramGraph:
                 )
                 continue
 
-            # 4.6b: Unique nominal class dominator S in C/T (all prod consumers live in 1 class T)
+            # 4.6b: Unique nominal class dominator S in C/T with 1:1 lifetime isomorphism (Paper 1 Thm. 4.6)
             owners = self.qual_prod_owners.get(qual, set())
             cls_owners = {
                 o.removeprefix("cls:")
@@ -4039,45 +4842,98 @@ class ProgramGraph:
                 if o.startswith("cls:") and o.removeprefix("cls:") != qual
             }
             non_cls_owners = {o for o in owners if not o.startswith("cls:")}
-            if len(cls_owners) == 1 and not non_cls_owners:
-                host_q = next(iter(cls_owners))
-                if self.is_writable_prod_class(host_q):
-                    host_mod = self.class_module[host_q]
-                    escapes_public_ret = any(
-                        fn.enclosing_class == host_q
-                        and not fn.name.startswith("_")
-                        and decl.simple_name
-                        in _extract_annotation_identifiers(fn.return_annotation)
-                        for fn in host_mod.functions
-                    )
-                    if not escapes_public_ret:
-                        clusters.append(
-                            ClassCompressionCluster(
-                                tier="single_owner",
-                                subkind="single_owner_slice",
-                                anchor_qualname=host_q,
-                                auxiliary_names=(),
-                                member_qualnames=(qual,),
-                                removable_qualnames=(qual,),
-                                removable_loc=rem_loc,
-                            )
-                        )
-                        continue
-
-            # 4.6c: Single-receiver ephemeral action wrapper W(r: T) ->> T
-            own_fields = [m for m in decl.members if isinstance(m, FieldMember)]
             if (
-                own_fields
-                and self.has_behavioral_computation(qual)
+                len(cls_owners) == 1
+                and not non_cls_owners
+                and not decl.form.is_dynamic
+                and not decl.explicit_metaclass
+                and not decl.class_keywords
+                and (not rcls.resolved_bases or rcls.resolved_bases == ("object",))
+                and all(
+                    method_owner_counts[m.name] == 1
+                    for m in decl_methods
+                    if not m.name.startswith("__")
+                )
+            ):
+                host_q = next(iter(cls_owners))
+                if self.is_writable_prod_class(host_q) and self._is_foldable_single_owner_slice(
+                    qual, host_q
+                ):
+                    clusters.append(
+                        ClassCompressionCluster(
+                            tier="single_owner",
+                            subkind="single_owner_slice",
+                            anchor_qualname=host_q,
+                            auxiliary_names=(),
+                            member_qualnames=(qual,),
+                            removable_qualnames=(qual,),
+                            removable_loc=rem_loc,
+                        )
+                    )
+                    continue
+
+            # 4.6c: Single-receiver ephemeral action wrapper W(r: T) ->> T (sole field r: T, zero extra state)
+            own_fields = [m for m in decl.members if isinstance(m, FieldMember)]
+            inst_attrs = c_mod.class_instance_attrs.get(qual, frozenset())
+            if (
+                self.has_behavioral_computation(qual)
                 and self.qual_external_type_ann_counts.get(qual, 0) == 0
                 and (not rcls.resolved_bases or rcls.resolved_bases == ("object",))
             ):
                 fp_targets: set[str] = set()
-                for fm in own_fields:
-                    for ident in _extract_annotation_identifiers(fm.annotation):
-                        resolved_t = self.resolve_symbol(c_mod.module_name, ident)
+                if len(own_fields) == 1 and not (inst_attrs - {own_fields[0].name}):
+                    direct_ann = ""
+                    try:
+                        direct_ann = _single_nominal_annotation(
+                            ast.parse(own_fields[0].annotation, mode="eval").body
+                        )
+                    except SyntaxError:
+                        direct_ann = ""
+                    if direct_ann:
+                        resolved_t = self.resolve_symbol(c_mod.module_name, direct_ann)
                         if resolved_t != qual and self.is_writable_prod_class(resolved_t):
                             fp_targets.add(resolved_t)
+                elif not own_fields and len(inst_attrs) <= 1:
+                    init_m = decl.member_map().get("__init__")
+                    if isinstance(init_m, MethodMember):
+                        init_ast: ast.stmt | None = None
+                        try:
+                            init_ast = ast.parse(init_m.source_text).body[0]
+                        except (SyntaxError, IndexError):
+                            init_ast = None
+                        if isinstance(init_ast, ast.FunctionDef) and len(init_ast.body) == 1:
+                            pos_p = [*init_ast.args.posonlyargs, *init_ast.args.args]
+                            st0 = init_ast.body[0]
+                            is_pure_store = (
+                                isinstance(st0, ast.Assign)
+                                and len(st0.targets) == 1
+                                and isinstance(st0.targets[0], ast.Attribute)
+                                and isinstance(st0.targets[0].value, ast.Name)
+                                and st0.targets[0].value.id == "self"
+                                and isinstance(st0.value, ast.Name)
+                            ) or (
+                                isinstance(st0, ast.AnnAssign)
+                                and isinstance(st0.target, ast.Attribute)
+                                and isinstance(st0.target.value, ast.Name)
+                                and st0.target.value.id == "self"
+                                and isinstance(st0.value, ast.Name)
+                            )
+                            if (
+                                is_pure_store
+                                and len(pos_p) == 2
+                                and pos_p[0].arg == "self"
+                                and not init_ast.args.kwonlyargs
+                                and not init_ast.args.vararg
+                                and not init_ast.args.kwarg
+                                and pos_p[1].annotation is not None
+                            ):
+                                direct_ann = _single_nominal_annotation(pos_p[1].annotation)
+                                if direct_ann:
+                                    resolved_t = self.resolve_symbol(c_mod.module_name, direct_ann)
+                                    if resolved_t != qual and self.is_writable_prod_class(
+                                        resolved_t
+                                    ):
+                                        fp_targets.add(resolved_t)
                 if len(fp_targets) == 1:
                     target_q = next(iter(fp_targets))
                     clusters.append(
@@ -4253,24 +5109,49 @@ class ProgramGraph:
         self,
         excluded: frozenset[str] = frozenset(),
     ) -> tuple[SharedCapabilityBundle, ...]:
-        cap_to_classes: dict[CapabilityKey, set[str]] = defaultdict(set)
+        method_cap_to_classes: dict[CapabilityKey, set[str]] = defaultdict(set)
+        field_cap_to_classes: dict[tuple[bool, CapabilityKey], set[str]] = defaultdict(set)
+        tokens_by_qual: dict[str, tuple[str, ...]] = {}
+        phrase_holder_counts: Counter[tuple[str, ...]] = Counter()
+
+        for qual, decl in self.declarations.items():
+            if not self.is_writable_prod_class(qual):
+                continue
+            toks = split_camel_phrase_tokens(decl.simple_name)
+            tokens_by_qual[qual] = toks
+            seen_ngrams: set[tuple[str, ...]] = set()
+            max_span = min(4, len(toks))
+            for i in range(len(toks)):
+                for span in range(1, max_span + 1):
+                    if i + span <= len(toks):
+                        seen_ngrams.add(toks[i : i + span])
+            for ng in seen_ngrams:
+                phrase_holder_counts[ng] += 1
+
         for qual, rcls in self.resolved_classes.items():
             if qual in excluded or not self.is_writable_prod_class(qual):
                 continue
             decl = rcls.declaration
             for m in decl.members:
-                if (
+                is_instance_dc_field = (
                     isinstance(m, FieldMember)
+                    and "ClassVar" not in m.annotation
                     and decl.dataclass_policy.is_dataclass
-                    and not decl.dataclass_policy.kw_only
-                ):
+                )
+                if is_instance_dc_field and not decl.dataclass_policy.kw_only:
                     continue
                 cap = self._member_capability_key(m)
-                if cap is not None:
-                    cap_to_classes[cap].add(qual)
+                if cap is None:
+                    continue
+                if is_instance_dc_field:
+                    field_cap_to_classes[(decl.dataclass_policy.frozen, cap)].add(qual)
+                else:
+                    method_cap_to_classes[cap].add(qual)
 
-        unfactored_extents: dict[frozenset[str], list[CapabilityKey]] = defaultdict(list)
-        for cap, holders in cap_to_classes.items():
+        unfactored_extents: dict[tuple[bool, frozenset[str]], list[CapabilityKey]] = defaultdict(
+            list
+        )
+        for cap, holders in method_cap_to_classes.items():
             if len(holders) < 2:
                 continue
             roots = {
@@ -4279,36 +5160,166 @@ class ProgramGraph:
                 if not any(anc in holders and anc != h for anc in self.resolved_classes[h].mro[1:])
             }
             if len(roots) >= 2:
-                unfactored_extents[frozenset(roots)].append(cap)
+                unfactored_extents[(False, frozenset(roots))].append(cap)
+
+        for (_is_frozen, cap), holders in field_cap_to_classes.items():
+            if len(holders) < 2:
+                continue
+            roots = {
+                h
+                for h in holders
+                if not any(anc in holders and anc != h for anc in self.resolved_classes[h].mro[1:])
+            }
+            if len(roots) >= 2:
+                unfactored_extents[(True, frozenset(roots))].append(cap)
 
         if not unfactored_extents:
             return ()
 
-        extent_list = sorted(unfactored_extents.keys(), key=lambda s: (-len(s), sorted(s)))
+        ordered_keys = sorted(
+            unfactored_extents.keys(),
+            key=lambda item: (int(item[0]), -len(item[1]), sorted(item[1])),
+        )
+        participating = frozenset().union(*(ext for _, ext in ordered_keys))
+
+        # Construct RequiredRelation including real primary-lineage ancestor scopes that cross
+        # any unfactored extent (Paper 1 Props. 4.1-4.2 & Thm. 4.3, zero heuristic counters).
+        rel_extents: dict[str, frozenset[str]] = {}
+        bundle_impl_keys: dict[tuple[bool, frozenset[str]], tuple[str, ...]] = {}
+        max_bundle_caps = max(len(v) for v in unfactored_extents.values())
+        for b_idx, key_pair in enumerate(ordered_keys):
+            caps_sorted = tuple(sorted(unfactored_extents[key_pair], key=lambda c: c.name))
+            impl_names = tuple(f"cap:{b_idx}:{c_idx}:{c.name}" for c_idx, c in enumerate(caps_sorted))
+            bundle_impl_keys[key_pair] = impl_names
+            for impl_name in impl_names:
+                rel_extents[impl_name] = key_pair[1]
+
+        lineage_candidates: dict[str, frozenset[str]] = {}
+        for q in sorted(participating):
+            for anc_q in self.resolved_classes[q].mro[1:]:
+                short_anc = _short_name(anc_q)
+                if (
+                    anc_q in ("object", "builtins.object")
+                    or short_anc in _PASSIVE_ANCESTOR_SHORT_NAMES
+                    or short_anc in ("AutoRegisterMeta", "DeclaredFamily", "FamilyMember")
+                    or anc_q in lineage_candidates
+                ):
+                    continue
+                if anc_q in self.declarations:
+                    full_desc = {
+                        d
+                        for d in self.subclasses_of.get(anc_q, ())
+                        if self.is_writable_prod_class(d)
+                    }
+                    if self.is_writable_prod_class(anc_q):
+                        full_desc.add(anc_q)
+                    in_part = full_desc & participating
+                    outside = sorted(full_desc - participating)[:8]
+                    witness_ext = frozenset(in_part | set(outside))
+                else:
+                    in_part = {
+                        p_q
+                        for p_q in participating
+                        if anc_q in self.resolved_classes[p_q].mro[1:]
+                    }
+                    witness_ext = frozenset(in_part | {f"__ext_base__:{anc_q}"})
+                if len(witness_ext) >= 2 and any(
+                    (witness_ext & ext) and (ext - witness_ext) and (witness_ext - ext)
+                    for _, ext in ordered_keys
+                ):
+                    lineage_candidates[anc_q] = witness_ext
+
+        lineage_weight = min(max(max_bundle_caps + 1, 2), 8)
+        for l_idx, (anc_q, w_ext) in enumerate(sorted(lineage_candidates.items())):
+            for rep_i in range(lineage_weight):
+                rel_extents[f"lineage:{l_idx}:{rep_i}:{anc_q}"] = w_ext
+
+        all_rel_extents = list(rel_extents.values())
+        residual_by_impl: dict[str, int] = defaultdict(int)
+        exact_by_bundle: dict[tuple[bool, frozenset[str]], bool] = {
+            kp: True for kp in ordered_keys
+        }
+
+        if not extents_are_laminar(all_rel_extents):
+            # Solve connected components independently so one large component never downgrades disjoint exact components
+            cons_to_impls: dict[str, list[str]] = defaultdict(list)
+            for ikey, iext in rel_extents.items():
+                for c_q in iext:
+                    cons_to_impls[c_q].append(ikey)
+            seen_impls: set[str] = set()
+            comp_limits = ExactSearchLimits()
+            for seed_i in sorted(rel_extents):
+                if seed_i in seen_impls:
+                    continue
+                comp_i: set[str] = {seed_i}
+                comp_c: set[str] = set()
+                q_bfs: deque[str] = deque([seed_i])
+                seen_impls.add(seed_i)
+                while q_bfs:
+                    cur_i = q_bfs.popleft()
+                    for c_q in rel_extents[cur_i]:
+                        if c_q not in comp_c:
+                            comp_c.add(c_q)
+                            for nxt_i in cons_to_impls[c_q]:
+                                if nxt_i not in seen_impls:
+                                    seen_impls.add(nxt_i)
+                                    comp_i.add(nxt_i)
+                                    q_bfs.append(nxt_i)
+                comp_sub_map = {ik: rel_extents[ik] for ik in sorted(comp_i)}
+                if extents_are_laminar(list(comp_sub_map.values())):
+                    continue
+                comp_rel = RequiredRelation.from_extents(comp_sub_map)
+                try:
+                    repair = factor_laminar_relation(comp_rel, limits=comp_limits)
+                    for rp in repair.residual.pairs:
+                        residual_by_impl[rp.implementation_key] += 1
+                except ExactSearchLimitExceeded:
+                    comp_exts = list(comp_sub_map.values())
+                    for kp in ordered_keys:
+                        b_keys = bundle_impl_keys[kp]
+                        if b_keys and b_keys[0] in comp_i:
+                            exact_by_bundle[kp] = False
+                            max_pw = max(
+                                (pairwise_crossing_deficit(kp[1], other_e) for other_e in comp_exts),
+                                default=0,
+                            )
+                            if max_pw > 0:
+                                for bk in b_keys:
+                                    residual_by_impl[bk] = max_pw
+
         bundles: list[SharedCapabilityBundle] = []
-        for ext in extent_list:
-            caps = tuple(sorted(unfactored_extents[ext], key=lambda c: c.name))
-            crossings = sum(
-                1
-                for other_ext in extent_list
-                if other_ext != ext
-                and (ext & other_ext)
-                and (ext - other_ext)
-                and (other_ext - ext)
+        for key_pair in ordered_keys:
+            is_field_bundle, ext = key_pair
+            caps = tuple(sorted(unfactored_extents[key_pair], key=lambda c: c.name))
+            shared_phrase = _infer_shared_classname_phrase(
+                ext, tokens_by_qual, phrase_holder_counts
             )
-            anc_sets = [
-                set(self.resolved_classes[q].mro[1:]) - {"builtins.object", "object"} for q in ext
-            ]
-            common_ancs = set.intersection(*anc_sets) if anc_sets else set()
-            divergent_parents = sum(1 for a_set in anc_sets if a_set - common_ancs)
-            eff_crossings = crossings + divergent_parents
-            is_crossing = eff_crossings > 0
             total_duplicated_pairs = (len(ext) - 1) * len(caps)
-            d_down = min(eff_crossings, total_duplicated_pairs) if is_crossing else 0
+            raw_d_down = sum(residual_by_impl.get(ik, 0) for ik in bundle_impl_keys[key_pair])
+            d_down = min(raw_d_down, total_duplicated_pairs)
+            is_crossing = d_down > 0
             e_excess = max(total_duplicated_pairs - d_down, 0)
+            gap_exact = exact_by_bundle[key_pair]
             cap_lines = sum(c.line_count for c in caps)
             rem_loc = (len(ext) - 1) * cap_lines - 2
-            if rem_loc >= 3 or len(caps) >= 2 or is_crossing:
+            admit = (
+                (
+                    len(caps) >= 2
+                    or (len(caps) >= 1 and (len(ext) >= 3 or bool(shared_phrase) or is_crossing))
+                )
+                if is_field_bundle
+                else (
+                    rem_loc >= 4
+                    or len(caps) >= 2
+                    or (cap_lines >= 3 and is_crossing)
+                    or (bool(shared_phrase) and (cap_lines >= 2 or len(ext) >= 3))
+                    or (
+                        cap_lines >= 2
+                        and any(self.declarations[q].simple_name.endswith("Mixin") for q in ext)
+                    )
+                )
+            )
+            if admit:
                 bundles.append(
                     SharedCapabilityBundle(
                         class_qualnames=tuple(sorted(ext)),
@@ -4317,11 +5328,15 @@ class ProgramGraph:
                         e_excess=e_excess,
                         is_crossing_product=is_crossing,
                         removable_loc=max(rem_loc, 1),
+                        shared_name_phrase=shared_phrase,
+                        is_field_bundle=is_field_bundle,
+                        gap_is_exact=gap_exact,
                     )
                 )
         bundles.sort(
             key=lambda b: (
                 -int(b.is_crossing_product),
+                -int(bool(b.shared_name_phrase)),
                 -b.removable_loc,
                 -len(b.class_qualnames),
                 b.class_qualnames[0],
@@ -4341,7 +5356,10 @@ class ProgramGraph:
         excl_2 = excl_1 | frozenset(q for c in dup_clusters for q in c.removable_qualnames)
 
         single_pairs = self.compute_single_consumer_collapses(excluded=excl_2)
-        excl_3 = excl_2 | frozenset(p for p, _ in single_pairs)
+        excl_3a = excl_2 | frozenset(p for p, _ in single_pairs)
+
+        empty_combiners = self.compute_empty_multi_child_combiners(excluded=excl_3a)
+        excl_3 = excl_3a | frozenset(q for c in empty_combiners for q in c.removable_qualnames)
 
         cartesian = self.compute_cartesian_product_clusters(excluded=excl_3)
         excl_4 = excl_3 | frozenset(q for c in cartesian for q in c.removable_qualnames)
@@ -4355,6 +5373,10 @@ class ProgramGraph:
         mirrors = self.compute_semantic_mirror_matches(excluded=excl_6)
 
         bicliques = self.compute_biclique_bundles(excluded=excl_5)
+        templates = self.compute_parameterized_template_bundles(
+            excluded=excl_5,
+            existing_bicliques=bicliques,
+        )
 
         self._ledger_cache = RemovableClassLedger(
             dead_qualnames=dead,
@@ -4365,5 +5387,88 @@ class ProgramGraph:
             single_owner_clusters=single_owners,
             mirror_clusters=mirrors,
             biclique_bundles=bicliques,
+            empty_combiner_clusters=empty_combiners,
+            template_bundles=templates,
         )
         return self._ledger_cache
+
+    def compute_parameterized_template_bundles(
+        self,
+        excluded: frozenset[str] = frozenset(),
+        *,
+        existing_bicliques: Sequence[SharedCapabilityBundle] | None = None,
+    ) -> tuple[ParameterizedTemplateBundle, ...]:
+        """Discover non-boolean, Proposition 3.3-safe parameterized template method cohorts."""
+        bicliques = (
+            existing_bicliques
+            if existing_bicliques is not None
+            else self.compute_biclique_bundles(excluded=excluded)
+        )
+        already_exact_pairs: set[tuple[str, str]] = {
+            (q, cap.name)
+            for b in bicliques
+            if not b.is_field_bundle
+            for q in b.class_qualnames
+            for cap in b.capabilities
+        }
+        tokens_by_qual: dict[str, tuple[str, ...]] = {}
+        phrase_holder_counts: Counter[tuple[str, ...]] = Counter()
+        existing_members: dict[str, frozenset[str]] = {}
+
+        by_method_name: dict[str, list[tuple[str, MethodMember]]] = defaultdict(list)
+        for qual, rcls in sorted(self.resolved_classes.items()):
+            if qual in excluded or not self.is_writable_prod_class(qual):
+                continue
+            decl = rcls.declaration
+            toks = split_camel_phrase_tokens(decl.simple_name)
+            tokens_by_qual[qual] = toks
+            seen_ng: set[tuple[str, ...]] = set()
+            for i in range(len(toks)):
+                for span in range(1, min(4, len(toks)) + 1):
+                    if i + span <= len(toks):
+                        seen_ng.add(toks[i : i + span])
+            for ng in seen_ng:
+                phrase_holder_counts[ng] += 1
+            existing_members[qual] = frozenset(rcls.winner_map())
+            for m in decl.members:
+                if (
+                    isinstance(m, MethodMember)
+                    and not m.is_abstract
+                    and not (m.name.startswith("__") and m.name.endswith("__"))
+                    and (qual, m.name) not in already_exact_pairs
+                ):
+                    by_method_name[m.name].append((qual, m))
+
+        method_candidates: list[tuple[str, str, str]] = []
+        for method_name, entries in sorted(by_method_name.items()):
+            if len(entries) < 2:
+                continue
+            holder_set = {q for q, _ in entries}
+            for qual, m_obj in entries:
+                if any(
+                    anc in holder_set and anc != qual
+                    for anc in self.resolved_classes[qual].mro[1:]
+                ):
+                    continue
+                method_candidates.append((qual, method_name, m_obj.source_text))
+
+        if len(method_candidates) < 2:
+            return ()
+
+        prelim = compute_parameterized_template_bundles_for_methods(
+            method_candidates,
+            existing_member_names_by_class=existing_members,
+        )
+        if not prelim:
+            return ()
+        phrases: dict[tuple[str, ...], str] = {
+            b.class_qualnames: _infer_shared_classname_phrase(
+                frozenset(b.class_qualnames), tokens_by_qual, phrase_holder_counts
+            )
+            for b in prelim
+        }
+        return compute_parameterized_template_bundles_for_methods(
+            method_candidates,
+            existing_member_names_by_class=existing_members,
+            shared_phrases_by_extent=phrases,
+        )

@@ -66,9 +66,7 @@ _DYNAMIC_MEMBER_CALLEES: frozenset[str] = frozenset(
 _DYNAMIC_BATCH_MEMBER_CALLEES: frozenset[str] = frozenset(
     {"declare_members", "declare_dataclass_members"}
 )
-_DYNAMIC_MARKER_CALLEES: frozenset[str] = frozenset(
-    {"declare_markers", "declare_empty_members"}
-)
+_DYNAMIC_MARKER_CALLEES: frozenset[str] = frozenset({"declare_markers", "declare_empty_members"})
 _DECORATOR_MEMBER_CALLEES: frozenset[str] = frozenset(
     {"register_member", "register_dataclass_member", "register_record"}
 )
@@ -748,7 +746,11 @@ class _FieldCallDecoder(MroDispatch):
             return MroDispatch.DISCARD
         kw_map = {kw.arg: kw.value for kw in call.keywords if kw.arg}
         has_def = bool(call.args or (_DEFAULT_FIELD_KEYS & kw_map.keys()))
-        kw_o = _BOOL_CONST.of(kw_map["kw_only"], default_kw_only) if "kw_only" in kw_map else default_kw_only
+        kw_o = (
+            _BOOL_CONST.of(kw_map["kw_only"], default_kw_only)
+            if "kw_only" in kw_map
+            else default_kw_only
+        )
         is_in = _BOOL_CONST.of(kw_map["init"], True) if "init" in kw_map else True
         out.append((has_def, kw_o, is_in))
         return MroDispatch.DISCARD
@@ -1170,9 +1172,7 @@ class _DecodedSpecEntries:
                 docstring="",
                 method_kind="",
                 method_wrap="",
-                keyword_fields=_decode_field_specs_expr(
-                    entry_expr, lineno=lineno, kw_only=kw_only
-                ),
+                keyword_fields=_decode_field_specs_expr(entry_expr, lineno=lineno, kw_only=kw_only),
                 attributes=(),
                 methods=(),
             )
@@ -1557,17 +1557,13 @@ class _FactoryCallScanner(MroDispatch):
                 callee, call, targets, lineno, end_lineno, col_offset, module_name, found
             )
         elif callee in _DYNAMIC_BATCH_RECORD_CALLEES:
-            self._decode_batch_records(
-                call, lineno, end_lineno, col_offset, module_name, found
-            )
+            self._decode_batch_records(call, lineno, end_lineno, col_offset, module_name, found)
         elif callee in _DYNAMIC_BATCH_MEMBER_CALLEES:
             self._decode_batch_members(
                 callee, call, lineno, end_lineno, col_offset, module_name, found
             )
         elif callee in _DYNAMIC_MARKER_CALLEES:
-            self._decode_markers(
-                callee, call, lineno, end_lineno, col_offset, module_name, found
-            )
+            self._decode_markers(callee, call, lineno, end_lineno, col_offset, module_name, found)
         return MroDispatch.DISCARD
 
     def _resolve_target_name(
@@ -1664,9 +1660,7 @@ class _FactoryCallScanner(MroDispatch):
         )
         bases = decoded.bases if decoded.has_explicit_bases else (ast.unparse(call.args[0]),)
         field_members = (
-            decoded.select_fields(call.args, 3, lineno=lineno)
-            if is_dc
-            else decoded.keyword_fields
+            decoded.select_fields(call.args, 3, lineno=lineno) if is_dc else decoded.keyword_fields
         )
         policy: DataclassPolicy = decoded.to_dataclass_options() if is_dc else NON_DATACLASS_POLICY
         found.append(
@@ -1751,7 +1745,9 @@ class _FactoryCallScanner(MroDispatch):
                 kw_only=False,
                 default_frozen=is_dc,
             )
-            policy: DataclassPolicy = entry.to_dataclass_options() if is_dc else NON_DATACLASS_POLICY
+            policy: DataclassPolicy = (
+                entry.to_dataclass_options() if is_dc else NON_DATACLASS_POLICY
+            )
             found.append(
                 StaticClassDeclaration.dynamic(
                     module_name=module_name,
@@ -1849,9 +1845,7 @@ class _RegisterDecoratorScanner(MroDispatch):
                 call.args[1], lineno=fn.lineno, kw_only=decoded.kw_only
             )
             method_name = (
-                (_STR_CONST.of(call.args[2]) or "__call__")
-                if len(call.args) >= 3
-                else "__call__"
+                (_STR_CONST.of(call.args[2]) or "__call__") if len(call.args) >= 3 else "__call__"
             )
         else:
             bases = decoded.bases if decoded.has_explicit_bases else (ast.unparse(call.args[0]),)
@@ -2373,12 +2367,7 @@ def compute_c3_mro(
                     chosen = candidate
                     break
             if not chosen:
-                ext_syms = {
-                    item
-                    for seq in non_empty
-                    for item in seq
-                    if item in opaque_externals
-                }
+                ext_syms = {item for seq in non_empty for item in seq if item in opaque_externals}
                 if len(ext_syms) < 2:
                     visiting.remove(symbol)
                     raise InconsistentC3MroError(
@@ -2426,7 +2415,7 @@ def _resolve_base_symbol(
         return base_resolver[(module_name, short)]
     if (module_name, short) in by_simple_in_module:
         return by_simple_in_module[(module_name, short)]
-    if short in unique_simple:
+    if "." not in stripped and short in unique_simple:
         return unique_simple[short]
     return stripped
 
@@ -2480,6 +2469,8 @@ def _compute_lookup_conflicts(
                 continue
             anc_own = own_members_by_class[anc]
             if member_name not in anc_own:
+                continue
+            if anc_own[member_name].is_abstract_item():
                 continue
             if anc_own[member_name].body_digest != winner_digest:
                 conflicts.append(
@@ -2708,7 +2699,9 @@ def verify_class_quotient_soundness(
                     )
             continue
         before_cls = before_graph[qual]
-        newly_abstract = after_cls.effective_abstract_methods - before_cls.effective_abstract_methods
+        newly_abstract = (
+            after_cls.effective_abstract_methods - before_cls.effective_abstract_methods
+        )
         if newly_abstract:
             names = ", ".join(sorted(newly_abstract))
             violations.append(
